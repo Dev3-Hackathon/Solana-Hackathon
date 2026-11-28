@@ -4,6 +4,8 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { WalletButton } from "@pollar/react";
+import { useWallet } from "@solana/wallet-adapter-react";
+import { PhantomWalletName } from "@solana/wallet-adapter-wallets";
 import { useSession } from "../context/SessionContext";
 import { fetchBackendHealth } from "../lib/api";
 
@@ -24,7 +26,18 @@ function ProofPayLogoMark() {
 export default function Navbar() {
   const pathname = usePathname();
   const router = useRouter();
-  const { role, walletAddress, isPollarConnected, isReady, switchRole } = useSession();
+  const {
+    role,
+    walletAddress,
+    phantomAddress,
+    isPollarConnected,
+    isPhantomConnected,
+    isReady,
+    switchRole,
+  } = useSession();
+
+  const { select, connect, disconnect, connecting } = useWallet();
+
   const [arbiterSol, setArbiterSol] = useState<number>(DUMMY_ARBITER_SOL);
   const [isLiveHealth, setIsLiveHealth] = useState<boolean>(false);
   const [showAdminDemoModal, setShowAdminDemoModal] = useState<boolean>(false);
@@ -47,6 +60,19 @@ export default function Navbar() {
       active = false;
     };
   }, []);
+
+  const handlePhantomClick = async () => {
+    if (isPhantomConnected) {
+      await disconnect().catch(() => {});
+      return;
+    }
+    try {
+      select(PhantomWalletName);
+      await connect();
+    } catch {
+      // Wallet adapter surfaces errors or modal if Phantom is unavailable
+    }
+  };
 
   const navLinks = [
     { href: "/client", label: "Client Portal", adminOnly: false },
@@ -111,7 +137,7 @@ export default function Navbar() {
             </nav>
           </div>
 
-          {/* Right: Uniform h-9 Status + Pollar Wallet + Role */}
+          {/* Right: Uniform h-9 Status + Pollar & Phantom Wallets + Role */}
           <div className="flex shrink-0 items-center gap-2">
             {!isOnboardingPage && (
               <span
@@ -138,6 +164,24 @@ export default function Navbar() {
                 Arbiter {arbiterSol.toFixed(2)} SOL
               </span>
             )}
+
+            <button
+              type="button"
+              onClick={handlePhantomClick}
+              disabled={connecting}
+              title={phantomAddress ?? "Connect Phantom Wallet"}
+              className={`inline-flex h-9 items-center whitespace-nowrap rounded-lg border px-3 text-xs font-semibold transition disabled:opacity-50 ${
+                isPhantomConnected
+                  ? "border-purple-200 bg-purple-50 text-purple-800 hover:bg-purple-100"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              {connecting
+                ? "Phantom..."
+                : phantomAddress
+                ? `Phantom · ${phantomAddress.slice(0, 4)}...${phantomAddress.slice(-4)}`
+                : "Connect Phantom"}
+            </button>
 
             {isPollarConnected && (
               <div className="inline-flex h-9 items-center [&_button]:!h-9 [&_button]:!min-h-0 [&_button]:!rounded-lg [&_button]:!px-3 [&_button]:!py-0 [&_button]:!text-xs [&_button]:!font-semibold [&_button]:!leading-none">

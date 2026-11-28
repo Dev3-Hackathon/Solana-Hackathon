@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { usePollar } from "@pollar/react";
+import { useWallet } from "@solana/wallet-adapter-react";
 
 export type UserRole = "client" | "seller" | "admin";
 
@@ -15,9 +16,11 @@ interface SessionContextValue {
   role: UserRole | null;
   walletAddress: string | null;
   pollarAddress: string | null;
+  phantomAddress: string | null;
   isReady: boolean;
   isWalletConnected: boolean;
   isPollarConnected: boolean;
+  isPhantomConnected: boolean;
   isPollarVerified: boolean;
   hasCompletedOnboarding: boolean;
   completeOnboarding: (nextRole: UserRole) => void;
@@ -41,6 +44,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     logout: pollarLogout,
   } = usePollar();
 
+  const {
+    publicKey: phantomPublicKey,
+    connected: isPhantomWalletConnected,
+    disconnect: phantomDisconnect,
+  } = useWallet();
+
   const [role, setRoleState] = useState<UserRole | null>(null);
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(false);
   const [isReady, setIsReady] = useState(false);
@@ -52,6 +61,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     ? solanaPollarWallet?.address ?? pollarWallet?.address ?? null
     : null;
   const isPollarVerified = Boolean(isPollarAuthenticated && isPollarVerifiedRaw);
+
+  const phantomAddress =
+    isPhantomWalletConnected && phantomPublicKey
+      ? phantomPublicKey.toBase58()
+      : null;
 
   useEffect(() => {
     const savedRole = window.localStorage.getItem(ROLE_STORAGE_KEY) as UserRole | null;
@@ -96,10 +110,14 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         // Ignore logout errors during session reset
       }
     }
+    if (isPhantomWalletConnected) {
+      phantomDisconnect().catch(() => {});
+    }
   };
 
+  const activeAddress = phantomAddress ?? pollarAddress;
   const walletAddress = isReady
-    ? pollarAddress ?? (role ? DEMO_WALLETS[role] : null)
+    ? activeAddress ?? (role ? DEMO_WALLETS[role] : null)
     : null;
 
   return (
@@ -108,9 +126,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         role: isReady ? role : null,
         walletAddress,
         pollarAddress: isReady ? pollarAddress : null,
+        phantomAddress: isReady ? phantomAddress : null,
         isReady,
-        isWalletConnected: isReady ? Boolean(pollarAddress) : false,
+        isWalletConnected: isReady ? Boolean(activeAddress) : false,
         isPollarConnected: isReady ? Boolean(pollarAddress) : false,
+        isPhantomConnected: isReady ? Boolean(phantomAddress) : false,
         isPollarVerified: isReady ? isPollarVerified : false,
         hasCompletedOnboarding: isReady ? hasCompletedOnboarding : false,
         completeOnboarding,

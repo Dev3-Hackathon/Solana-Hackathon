@@ -1,531 +1,399 @@
 "use client";
 
-import React, { Suspense, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import { LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { useJobs } from "../../../context/JobContext";
 import { useSession } from "../../../context/SessionContext";
-import { fetchJobReport, triggerJobEvaluation } from "../../../lib/api";
+import { fetchJobReport } from "../../../lib/api";
 import { Verdict } from "../../../types";
 
-const FALLBACK_SOL_USD = 150;
+function explorerTxUrl(sig: string): string {
+  return `https://explorer.solana.com/tx/${encodeURIComponent(sig)}?cluster=devnet`;
+}
 
-function JobDetailContent() {
+function explorerAddressUrl(addr: string): string {
+  return `https://explorer.solana.com/address/${encodeURIComponent(addr)}?cluster=devnet`;
+}
+
+export default function JobDetailPage() {
   const params = useParams<{ pda: string }>();
-  const pda = params?.pda ?? "";
+  const pda = decodeURIComponent(params?.pda ?? "");
 
   const {
-    isLoaded,
     getJobByPda,
+    refreshJobOnChain,
     submitWork,
     recordVerdict,
-    approveJob,
     disputeJob,
-    resolveDispute,
+    finalizeJob,
+    lastTxSignature,
   } = useJobs();
-  const { role, loginAsDemo } = useSession();
+  const { role, pollarAddress, walletAddress } = useSession();
+
+  const record = getJobByPda(pda);
+  const job = record?.job;
 
   const [deliverableUri, setDeliverableUri] = useState("");
   const [disputeReason, setDisputeReason] = useState("");
-  const [clientBps, setClientBps] = useState<number>(5000);
-
-  const [isEvaluating, setIsEvaluating] = useState(false);
-  const [evalError, setEvalError] = useState<{
-    message: string;
-    isTimeout404?: boolean;
-  } | null>(null);
-
-  const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
-  const [solUsdRate, setSolUsdRate] = useState<number>(FALLBACK_SOL_USD);
+  const [verdictReport, setVerdictReport] = useState<Verdict | null>(
+    record?.verdict ?? null
+  );
+  const [reportNotice, setReportNotice] = useState<string | null>(null);
+  const [txLink, setTxLink] = useState<string | null>(
+    record?.txSignature ?? lastTxSignature ?? null
+  );
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [nowSecs, setNowSecs] = useState<number>(() =>
+    Math.floor(Date.now() / 1000)
+  );
 
   useEffect(() => {
-    const timer = setInterval(() => {
+    const timer = window.setInterval(() => {
       setNowSecs(Math.floor(Date.now() / 1000));
     }, 1000);
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, []);
+
+  const loadReportAndChain = useCallback(async () => {
+    if (!pda) return;
+    await refreshJobOnChain(pda).catch(() => {});
+    const rep = await fetchJobReport(pda).catch(() => null);
+    if (rep) {
+      if (rep.data) {
+        setVerdictReport(rep.data);
+        setReportNotice(null);
+        recordVerdict(pda, rep.data);
+      } else if (rep.message) {
+        setReportNotice(rep.message);
+      }
+    }
+  }, [pda, refreshJobOnChain, recordVerdict]);
 
   useEffect(() => {
-    let active = true;
-    fetch("https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        const price = data?.solana?.usd;
-        if (active && typeof price === "number" && price > 0) {
-          setSolUsdRate(price);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
+    loadReportAndChain();
+  }, [loadReportAndChain]);
 
-  if (!isLoaded) {
-    return <div className="text-sm text-slate-500">Loading contract details...</div>;
-  }
+  useEffect(() => {
+    if (record?.txSignature) {
+      setTxLink(record.txSignature);
+    }
+  }, [record?.txSignature]);
 
-  const record = getJobByPda(pda);
-  if (!record) {
+  if (!record || !job) {
     return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center space-y-3">
-        <p className="text-sm font-medium text-slate-700">Escrow PDA not found.</p>
-        <Link href="/" className="text-xs font-semibold text-indigo-600 hover:underline">
-          ← Back to Home
+      <div className="mx-auto max-w-3xl px-4 py-10">
+        <p className="text-sm text-slate-600">Job not found for PDA: {pda}</p>
+        <Link
+          href="/"
+          className="mt-4 inline-block text-sm font-medium text-indigo-600 hover:underline"
+        >
+          ← Back to jobs
         </Link>
       </div>
     );
   }
 
-  const { job, title, description, verdict, disputeReason: savedDisputeReason } = record;
-  const amountSol = job.amount / 1_000_000_000;
-  const amountUsd = amountSol * solUsdRate;
+  const amountSol = (job.amount / LAMPORTS_PER_SOL).toFixed(4);
+  const disputeWindowSecs = job.disputeWindowSecs > 0 ? job.disputeWindowSecs : 300;
+  const windowClosesAt =
+    job.verdictProposedAt > 0 ? job.verdictProposedAt + disputeWindowSecs : 0;
+  const isWindowElapsed = windowClosesAt > 0 && nowSecs >= windowClosesAt;
+  const secsRemaining =
+    windowClosesAt > 0 ? Math.max(0, windowClosesAt - nowSecs) : 0;
 
-  const disputeWindowSecs = Number(job.disputeWindowSecs) || 300;
-  const deadlineSecs = job.submittedAt > 0 ? job.submittedAt + disputeWindowSecs : 0;
-  const secondsRemaining = deadlineSecs > 0 ? Math.max(0, deadlineSecs - nowSecs) : 0;
-  const isOverdue = job.status === "Submitted" && deadlineSecs > 0 && nowSecs >= deadlineSecs;
+  const canSubmit = job.status === "Funded" || job.status === "Accepted";
+  const canDispute =
+    job.status === "Submitted" || job.status === "VerdictProposed";
+  const canFinalize =
+    job.status === "VerdictProposed" && isWindowElapsed;
 
-  const handleSubmitWork = (e: React.FormEvent) => {
+  const handleSubmitWork = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deliverableUri.trim()) return;
-    submitWork(pda, deliverableUri.trim());
-    setDeliverableUri("");
-  };
+    setErrorMsg(null);
+    const trimmedUri = deliverableUri.trim();
+    if (!trimmedUri) {
+      setErrorMsg("Please enter a deliverable URL or URI.");
+      return;
+    }
 
-  const handleRunAiEvaluation = async () => {
-    if (isEvaluating) return;
-    setIsEvaluating(true);
-    setEvalError(null);
-
+    setBusyAction("submit");
     try {
-      await triggerJobEvaluation(pda);
-      const report = await fetchJobReport(pda);
-
-      if (report.isTimeout || !report.data) {
-        setEvalError({
-          message:
-            report.message ||
-            "Review window expired (404 REPORT_NOT_FOUND). Manual dispute resolution is now unlocked.",
-          isTimeout404: true,
-        });
-        return;
-      }
-
-      recordVerdict(
-        pda,
-        report.data,
-        report.data.verdict === "inconclusive" ? "Disputed" : "Submitted"
-      );
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "AI evaluation failed (502 Bad Gateway).";
-      const isTimeout404 =
-        message.includes("404") || message.includes("REPORT_NOT_FOUND");
-      setEvalError({
-        message: isTimeout404
-          ? "Review window expired (404 REPORT_NOT_FOUND). Manual dispute resolution is now unlocked."
-          : message,
-        isTimeout404,
-      });
+      const sig = await submitWork(pda, trimmedUri);
+      if (sig) setTxLink(sig);
+      setDeliverableUri("");
+      await loadReportAndChain();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to submit work.");
     } finally {
-      setIsEvaluating(false);
+      setBusyAction(null);
     }
   };
 
-  const handleSimulateOfflineVerdict = (outcome: "pass" | "fail" | "inconclusive") => {
-    setEvalError(null);
-    const mockVerdict: Verdict = {
-      verdict: outcome,
-      score: outcome === "pass" ? 94 : outcome === "fail" ? 32 : 48,
-      summary:
-        outcome === "pass"
-          ? "All acceptance criteria verified successfully."
-          : outcome === "fail"
-          ? "Submitted deliverable misses required test coverage and latency thresholds."
-          : "AI confidence below threshold — escalated to Admin arbitration.",
-      criteria: [
-        {
-          criterion: description,
-          met: outcome === "pass" ? true : outcome === "fail" ? false : null,
-          evidence: `Simulated ${outcome.toUpperCase()} evaluation`,
-          confidence: outcome === "inconclusive" ? 0.48 : 0.94,
-        },
-      ],
-      risks: outcome === "pass" ? [] : ["Requires manual reviewer inspection"],
-    };
-    recordVerdict(pda, mockVerdict, outcome === "inconclusive" ? "Disputed" : "Submitted");
+  const handleDispute = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setBusyAction("dispute");
+    try {
+      const sig = await disputeJob(
+        pda,
+        disputeReason.trim() || "Disputed via ProofPay"
+      );
+      if (sig) setTxLink(sig);
+      setDisputeReason("");
+      await loadReportAndChain();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to submit dispute."
+      );
+    } finally {
+      setBusyAction(null);
+    }
   };
 
-  return (
-    <div className="space-y-6">
-      {/* Top Breadcrumb & Quick Role Switcher for Testing */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Link
-          href={role === "seller" ? "/seller" : role === "admin" ? "/admin" : "/client"}
-          className="text-xs font-semibold text-indigo-600 hover:underline"
-        >
-          ← Back to Portal
-        </Link>
+  const handleFinalize = async () => {
+    setErrorMsg(null);
+    setBusyAction("finalize");
+    try {
+      const sig = await finalizeJob(pda);
+      if (sig) setTxLink(sig);
+      await loadReportAndChain();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to finalize job.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
-        <div className="flex items-center gap-1.5 text-xs">
-          <span className="text-slate-500">Preview as:</span>
-          {(["client", "seller", "admin"] as const).map((r) => (
-            <button
-              key={r}
-              type="button"
-              onClick={() => loginAsDemo(r)}
-              className={`rounded-md px-2.5 py-1 font-medium capitalize transition ${
-                role === r
-                  ? "bg-indigo-600 text-white"
-                  : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-              }`}
-            >
-              {r}
-            </button>
-          ))}
-        </div>
+  const activeWallet = pollarAddress || walletAddress || "Not connected";
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-6 px-4 py-8">
+      <div className="flex items-center justify-between">
+        <Link
+          href="/"
+          className="text-sm font-medium text-indigo-600 hover:underline"
+        >
+          ← Back to Jobs
+        </Link>
+        <button
+          type="button"
+          onClick={() => loadReportAndChain()}
+          className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+        >
+          Refresh On-Chain State
+        </button>
       </div>
 
-      {/* Contract Header Card */}
-      <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs space-y-4">
+      <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-xs text-slate-400">Job #{job.jobId}</span>
-              <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
-                {job.status}
-              </span>
-              {isOverdue && (
-                <span className="rounded-full bg-red-100 px-2.5 py-0.5 text-xs font-semibold text-red-700">
-                  Review Timed Out · Dispute Unlocked
-                </span>
-              )}
-            </div>
-            <h1 className="text-xl font-bold text-slate-900">{title}</h1>
-            <p className="text-sm text-slate-600">{description}</p>
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wide text-indigo-600">
+              Job #{job.jobId} · {job.status}
+            </p>
+            <h1 className="mt-1 text-2xl font-bold text-slate-900">
+              {record.title}
+            </h1>
+            <p className="mt-2 text-sm text-slate-600">{record.description}</p>
           </div>
-
-          <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-right">
-            <div className="text-xs font-medium text-slate-500">Escrow Locked</div>
-            <div className="text-xl font-bold text-slate-900 tabular-nums">
-              {amountSol.toFixed(2)} SOL
-            </div>
-            <div className="text-xs text-slate-500 tabular-nums">
-              ≈ ${amountUsd.toFixed(2)} USD
-            </div>
+          <div className="text-right">
+            <p className="text-xs text-slate-500">Escrow Amount</p>
+            <p className="text-xl font-bold text-slate-900">{amountSol} SOL</p>
           </div>
         </div>
 
-        {/* Addresses & Deliverable Metadata */}
-        <div className="grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 text-xs sm:grid-cols-3">
+        <dl className="mt-6 grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 text-xs sm:grid-cols-2">
           <div>
-            <span className="block font-medium text-slate-500">Escrow PDA</span>
-            <span className="font-mono text-slate-800">
-              {pda.slice(0, 10)}...{pda.slice(-8)}
-            </span>
+            <dt className="text-slate-500">Job PDA</dt>
+            <dd className="mt-0.5 truncate font-mono text-slate-800">
+              <a
+                href={explorerAddressUrl(pda)}
+                target="_blank"
+                rel="noreferrer"
+                className="hover:underline"
+              >
+                {pda}
+              </a>
+            </dd>
           </div>
           <div>
-            <span className="block font-medium text-slate-500">Client Wallet</span>
-            <span className="font-mono text-slate-800">
-              {job.client.slice(0, 8)}...{job.client.slice(-6)}
-            </span>
+            <dt className="text-slate-500">Active Pollar Wallet ({role})</dt>
+            <dd className="mt-0.5 truncate font-mono text-slate-800">
+              {activeWallet}
+            </dd>
           </div>
           <div>
-            <span className="block font-medium text-slate-500">Seller Wallet</span>
-            <span className="font-mono text-slate-800">
-              {job.freelancer.slice(0, 8)}...{job.freelancer.slice(-6)}
-            </span>
+            <dt className="text-slate-500">Client</dt>
+            <dd className="mt-0.5 truncate font-mono text-slate-800">
+              {job.client}
+            </dd>
           </div>
-        </div>
+          <div>
+            <dt className="text-slate-500">Freelancer (Payout Target)</dt>
+            <dd className="mt-0.5 truncate font-mono text-slate-800">
+              {job.freelancer}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-slate-500">Dispute Window</dt>
+            <dd className="mt-0.5 text-slate-800">
+              {disputeWindowSecs}s{" "}
+              {windowClosesAt > 0 &&
+                (isWindowElapsed
+                  ? "(Elapsed — ready to finalize)"
+                  : `(${secsRemaining}s remaining)`)}
+            </dd>
+          </div>
+          {job.deliverableUri && (
+            <div>
+              <dt className="text-slate-500">Submitted Deliverable</dt>
+              <dd className="mt-0.5 truncate text-indigo-600">
+                <a
+                  href={job.deliverableUri}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="hover:underline"
+                >
+                  {job.deliverableUri}
+                </a>
+              </dd>
+            </div>
+          )}
+        </dl>
 
-        {job.deliverableUri && (
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
-            <span className="font-semibold text-slate-700">Submitted Deliverable: </span>
+        {txLink && (
+          <div className="mt-4 rounded-lg bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900">
+            Latest On-Chain Tx:{" "}
             <a
-              href={job.deliverableUri}
+              href={explorerTxUrl(txLink)}
               target="_blank"
               rel="noreferrer"
-              className="font-mono text-indigo-600 underline break-all"
+              className="font-mono font-semibold underline"
             >
-              {job.deliverableUri}
+              {txLink}
             </a>
-            {job.status === "Submitted" && (
-              <span className="ml-3 text-slate-500">
-                {isOverdue
-                  ? `(Review timeout elapsed after ${disputeWindowSecs}s)`
-                  : `(Auto-timeout in ${secondsRemaining}s / ${disputeWindowSecs}s window)`}
-              </span>
-            )}
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700">
+            {errorMsg}
           </div>
         )}
       </div>
 
-      {/* Payout Confirmation Notice for Finalized / Released Jobs */}
-      {["Released", "Resolved"].includes(job.status) && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-950 space-y-1">
-          <div className="font-semibold">Escrow Finalized &amp; Payout Dispatched</div>
-          <p className="text-emerald-900">
-            Funds have been released from PDA{" "}
-            <span className="font-mono">
-              {pda.slice(0, 8)}...{pda.slice(-6)}
-            </span>
-            . Open your Pollar wallet menu in the navbar to check your updated balance and transaction
-            history.
-          </p>
-        </div>
-      )}
-
-      {/* 1. SELLER: Submit Deliverable (when status is Funded) */}
-      {job.status === "Funded" && (
+      {/* Seller Deliverable Submission (Relayed via submit-for) */}
+      {canSubmit && (
         <form
           onSubmit={handleSubmitWork}
-          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3"
+          className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm"
         >
           <h2 className="text-base font-semibold text-slate-900">
-            Seller Action: Submit Deliverable
+            Submit Deliverable (Relayed On-Chain)
           </h2>
-          <p className="text-xs text-slate-600">
-            Provide a GitHub PR, commit URL, or deployment link for AI verification against the hashed spec.
+          <p className="mt-1 text-xs text-slate-500">
+            Backend relayer signs <code>submit_work_for</code> for your Pollar
+            wallet and triggers AI evaluation.
           </p>
-          <div className="flex flex-col gap-3 sm:flex-row">
+          <div className="mt-4 flex flex-col gap-3 sm:flex-row">
             <input
               type="url"
               required
-              placeholder="https://github.com/org/repo/pull/42"
+              placeholder="https://github.com/org/repo or deployed demo URL"
               value={deliverableUri}
               onChange={(e) => setDeliverableUri(e.target.value)}
+              disabled={busyAction !== null}
               className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             />
             <button
               type="submit"
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
+              disabled={busyAction !== null}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
             >
-              Submit Work
+              {busyAction === "submit" ? "Submitting..." : "Submit Work"}
             </button>
           </div>
         </form>
       )}
 
-      {/* 2. AI ARBITRATION VERDICT & RETRYABLE EVALUATION */}
-      {["Submitted", "VerdictProposed", "Disputed", "Released", "Refunded", "Resolved"].includes(
-        job.status
-      ) && (
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                AI Arbiter Evaluation
-              </h2>
-              <p className="text-xs text-slate-600">
-                Arbiter relayer grades deliverable against canonical spec and posts verdict on-chain.
-              </p>
-            </div>
-
-            {job.status === "Submitted" && (
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={isEvaluating}
-                  onClick={handleRunAiEvaluation}
-                  className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
-                >
-                  {isEvaluating
-                    ? "Evaluating..."
-                    : evalError
-                    ? "Retry AI Evaluation"
-                    : "Run AI Evaluation"}
-                </button>
-              </div>
-            )}
-          </div>
-
-          {evalError && (
-            <div
-              className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-xs ${
-                evalError.isTimeout404
-                  ? "border-amber-300 bg-amber-50 text-amber-900"
-                  : "border-red-200 bg-red-50 text-red-800"
-              }`}
-            >
-              <span>{evalError.message}</span>
-              {!evalError.isTimeout404 && (
-                <button
-                  type="button"
-                  onClick={handleRunAiEvaluation}
-                  className="rounded bg-red-700 px-2.5 py-1 font-semibold text-white hover:bg-red-800"
-                >
-                  Retry Now
-                </button>
-              )}
-            </div>
-          )}
-
-          {job.status === "Submitted" && !verdict && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50 p-3 text-xs">
-              <span className="font-medium text-slate-600">Offline Demo Simulate:</span>
-              <button
-                type="button"
-                onClick={() => handleSimulateOfflineVerdict("pass")}
-                className="rounded bg-emerald-100 px-2.5 py-1 font-semibold text-emerald-800 hover:bg-emerald-200"
-              >
-                Pass Verdict
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSimulateOfflineVerdict("fail")}
-                className="rounded bg-red-100 px-2.5 py-1 font-semibold text-red-800 hover:bg-red-200"
-              >
-                Fail Verdict
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSimulateOfflineVerdict("inconclusive")}
-                className="rounded bg-amber-100 px-2.5 py-1 font-semibold text-amber-800 hover:bg-amber-200"
-              >
-                Inconclusive (Auto-Dispute)
-              </button>
-            </div>
-          )}
-
-          {verdict && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <span
-                  className={`rounded-full px-2.5 py-0.5 text-xs font-bold uppercase ${
-                    verdict.verdict === "pass"
-                      ? "bg-emerald-100 text-emerald-800"
-                      : verdict.verdict === "fail"
-                      ? "bg-red-100 text-red-800"
-                      : "bg-amber-100 text-amber-800"
-                  }`}
-                >
-                  Verdict: {verdict.verdict}
-                </span>
-                <span className="text-xs font-medium text-slate-500 tabular-nums">
-                  Score: {verdict.score}/100
-                </span>
-              </div>
-              <p className="text-sm text-slate-800">{verdict.summary}</p>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 3. CLIENT ACTIONS: Approve & Release OR Raise Dispute */}
-      {["Submitted", "VerdictProposed"].includes(job.status) && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <div className="rounded-xl border border-emerald-200 bg-white p-5 shadow-xs space-y-3">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Client Action: Approve &amp; Release Funds
-            </h3>
-            <p className="text-xs text-slate-600">
-              Releases {amountSol.toFixed(2)} SOL (≈ ${amountUsd.toFixed(2)}) directly from the PDA vault to the Seller.
+      {/* AI Verdict Report */}
+      <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+        <h2 className="text-base font-semibold text-slate-900">AI Verdict</h2>
+        {verdictReport ? (
+          <div className="mt-3 space-y-2 text-sm text-slate-700">
+            <p>
+              Verdict:{" "}
+              <span className="font-semibold uppercase">
+                {verdictReport.verdict}
+              </span>{" "}
+              (Score: {verdictReport.score})
             </p>
-            <button
-              type="button"
-              onClick={() => approveJob(pda)}
-              className="w-full rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
-            >
-              Approve &amp; Release {amountSol.toFixed(2)} SOL
-            </button>
+            {verdictReport.summary && <p>{verdictReport.summary}</p>}
           </div>
+        ) : (
+          <p className="mt-2 text-xs text-slate-500">
+            {reportNotice ||
+              "No AI verdict posted yet. Submit work and refresh to check status."}
+          </p>
+        )}
+      </div>
 
-          <div className="rounded-xl border border-red-200 bg-white p-5 shadow-xs space-y-3">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Raise Escrow Dispute
-            </h3>
-            <p className="text-xs text-slate-600">
-              {isOverdue || evalError?.isTimeout404 || verdict?.verdict === "fail"
-                ? "Dispute window is unlocked. Escalate to Admin arbitration."
-                : `Unlocks automatically after ${disputeWindowSecs}s timeout (${secondsRemaining}s remaining) or if AI review fails.`}
-            </p>
-            <input
-              type="text"
-              placeholder="Reason for dispute (optional)"
-              value={disputeReason}
-              onChange={(e) => setDisputeReason(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={!isOverdue && !evalError?.isTimeout404 && verdict?.verdict !== "fail"}
-              onClick={() => disputeJob(pda, disputeReason)}
-              className="w-full rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
-            >
-              Open Dispute
-            </button>
-          </div>
+      {/* Finalize After Dispute Window & Dispute Controls */}
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+        <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+          <h2 className="text-base font-semibold text-slate-900">
+            Finalize & Release Funds
+          </h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Available once the dispute window closes after a proposed verdict.
+            Sends payout directly to the seller&apos;s Pollar wallet.
+          </p>
+          <button
+            type="button"
+            disabled={!canFinalize || busyAction !== null}
+            onClick={handleFinalize}
+            className="mt-4 w-full rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {busyAction === "finalize"
+              ? "Finalizing..."
+              : canFinalize
+              ? "Finalize Job"
+              : windowClosesAt > 0
+              ? `Finalize in ${secsRemaining}s`
+              : "Waiting for Verdict Window"}
+          </button>
         </div>
-      )}
 
-      {/* 4. ADMIN RESOLUTION PANEL (when status is Disputed) */}
-      {job.status === "Disputed" && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50/50 p-5 shadow-xs space-y-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Admin Arbitration: Resolve Disputed Escrow
-            </h2>
-            <p className="text-xs text-slate-600">
-              {savedDisputeReason
-                ? `Dispute Reason: "${savedDisputeReason}"`
-                : "Select basis points (BPS) allocation between Client refund and Seller payout."}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {[
-              { label: "100% Refund Client", bps: 10000 },
-              { label: "50% / 50% Split", bps: 5000 },
-              { label: "100% Pay Seller", bps: 0 },
-            ].map((preset) => (
-              <button
-                key={preset.bps}
-                type="button"
-                onClick={() => setClientBps(preset.bps)}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-                  clientBps === preset.bps
-                    ? "border-indigo-600 bg-indigo-600 text-white"
-                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                }`}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-slate-200 bg-white p-3 text-xs">
-            <div>
-              <span className="text-slate-500">Client Refund: </span>
-              <strong className="text-slate-900 tabular-nums">
-                {((amountSol * clientBps) / 10000).toFixed(2)} SOL ({(clientBps / 100).toFixed(0)}%)
-              </strong>
-            </div>
-            <div>
-              <span className="text-slate-500">Seller Payout: </span>
-              <strong className="text-slate-900 tabular-nums">
-                {((amountSol * (10000 - clientBps)) / 10000).toFixed(2)} SOL (
-                {((10000 - clientBps) / 100).toFixed(0)}%)
-              </strong>
-            </div>
-            <button
-              type="button"
-              onClick={() => resolveDispute(pda, clientBps)}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-            >
-              Execute On-Chain Split
-            </button>
-          </div>
-        </div>
-      )}
+        <form
+          onSubmit={handleDispute}
+          className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm"
+        >
+          <h2 className="text-base font-semibold text-slate-900">
+            Raise Dispute
+          </h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Escalates the job to Admin resolution via backend relayer{" "}
+            <code>dispute_for</code>.
+          </p>
+          <input
+            type="text"
+            placeholder="Reason for dispute (optional)"
+            value={disputeReason}
+            onChange={(e) => setDisputeReason(e.target.value)}
+            disabled={!canDispute || busyAction !== null}
+            className="mt-3 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-50"
+          />
+          <button
+            type="submit"
+            disabled={!canDispute || busyAction !== null}
+            className="mt-3 w-full rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {busyAction === "dispute" ? "Disputing..." : "Dispute Job"}
+          </button>
+        </form>
+      </div>
     </div>
-  );
-}
-
-export default function JobDetailPage() {
-  return (
-    <Suspense fallback={<div className="text-sm text-slate-500">Loading contract details...</div>}>
-      <JobDetailContent />
-    </Suspense>
   );
 }

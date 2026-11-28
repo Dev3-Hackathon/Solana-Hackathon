@@ -1,6 +1,7 @@
 import { Verdict } from "../types";
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL ?? "http://localhost:4000";
+const BACKEND_URL =
+  process.env.NEXT_PUBLIC_BACKEND_URL || "https://proofpay-backend-iujd.onrender.com";
 
 export interface JobReportResult {
   success: boolean;
@@ -46,6 +47,30 @@ export interface ConfirmFundingResponse {
   error?: string;
 }
 
+export interface RelayerActionResult {
+  ok?: boolean;
+  txSignature?: string;
+  signature?: string;
+  job?: Record<string, unknown>;
+  error?: string;
+  message?: string;
+  code?: string;
+}
+
+function extractTxSignature(
+  payload: RelayerActionResult | null | undefined
+): string | null {
+  if (!payload) return null;
+  return payload.txSignature ?? payload.signature ?? null;
+}
+
+function extractErrorMessage(
+  data: RelayerActionResult,
+  fallback: string
+): string {
+  return data.error || data.message || data.code || fallback;
+}
+
 export function buildCriteriaArray(rawInput: string, fallbackTitle?: string): string[] {
   const splitItems = rawInput
     .split(/[\r\n,;•]+/)
@@ -72,11 +97,146 @@ export function buildCriteriaArray(rawInput: string, fallbackTitle?: string): st
 }
 
 /**
+ * Fetches the decoded on-chain job state and optional txSignature from the backend.
+ */
+export async function fetchJobOnChain(jobPda: string): Promise<{
+  job?: Record<string, unknown>;
+  txSignature?: string | null;
+} | null> {
+  const res = await fetch(
+    `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}`,
+    {
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) return null;
+  const data = (await res.json()) as Record<string, unknown>;
+  return {
+    job: (data.job && typeof data.job === "object"
+      ? data.job
+      : data) as Record<string, unknown>,
+    txSignature:
+      typeof data.txSignature === "string"
+        ? data.txSignature
+        : typeof data.signature === "string"
+        ? data.signature
+        : null,
+  };
+}
+
+/**
+ * Relays work submission on-chain via arbiter key for a Pollar seller.
+ */
+export async function submitWorkFor(
+  jobPda: string,
+  url: string,
+  wallet: string
+): Promise<{ txSignature: string | null; job?: Record<string, unknown> }> {
+  const res = await fetch(
+    `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/submit-for`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, wallet }),
+    }
+  );
+  const data = (await res.json().catch(() => ({}))) as RelayerActionResult;
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, `submit-for failed (${res.status})`));
+  }
+  return {
+    txSignature: extractTxSignature(data),
+    job: data.job,
+  };
+}
+
+/**
+ * Relays a dispute on-chain via arbiter key for the client or freelancer.
+ */
+export async function disputeFor(
+  jobPda: string,
+  by: string,
+  reason?: string
+): Promise<{ txSignature: string | null; job?: Record<string, unknown> }> {
+  const res = await fetch(
+    `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/dispute-for`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        by,
+        ...(reason ? { reason } : {}),
+      }),
+    }
+  );
+  const data = (await res.json().catch(() => ({}))) as RelayerActionResult;
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, `dispute-for failed (${res.status})`));
+  }
+  return {
+    txSignature: extractTxSignature(data),
+    job: data.job,
+  };
+}
+
+/**
+ * Finalizes a job on-chain after the dispute window closes.
+ */
+export async function finalizeJobApi(
+  jobPda: string
+): Promise<{ txSignature: string | null; job?: Record<string, unknown> }> {
+  const res = await fetch(
+    `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/finalize`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    }
+  );
+  const data = (await res.json().catch(() => ({}))) as RelayerActionResult;
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, `finalize failed (${res.status})`));
+  }
+  return {
+    txSignature: extractTxSignature(data),
+    job: data.job,
+  };
+}
+
+/**
+ * Resolves a disputed job via backend admin keypair after verifying admin password.
+ */
+export async function adminResolve(
+  jobPda: string,
+  release: boolean,
+  password: string
+): Promise<{ txSignature: string | null; job?: Record<string, unknown> }> {
+  const res = await fetch(
+    `${BACKEND_URL}/api/admin/jobs/${encodeURIComponent(jobPda)}/resolve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ release, password }),
+    }
+  );
+  const data = (await res.json().catch(() => ({}))) as RelayerActionResult;
+  if (!res.ok) {
+    throw new Error(
+      extractErrorMessage(data, `admin resolve failed (${res.status})`)
+    );
+  }
+  return {
+    txSignature: extractTxSignature(data),
+    job: data.job,
+  };
+}
+
+/**
  * Y22: Fetches the AI verdict report for a job PDA.
  * Gracefully handles 404 REPORT_NOT_FOUND when a job was disputed after review timeout.
  */
 export async function fetchJobReport(jobPda: string): Promise<JobReportResult> {
-  const res = await fetch(`${BACKEND_URL}/api/reports/${jobPda}`, {
+  const res = await fetch(`${BACKEND_URL}/api/reports/${encodeURIComponent(jobPda)}`, {
     cache: "no-store",
   });
 
@@ -144,7 +304,9 @@ export async function postJobSpec(payload: {
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Failed to upload spec (${res.status})`);
+    throw new Error(
+      err.error || err.message || `Failed to upload spec (${res.status})`
+    );
   }
 
   return (await res.json()) as SpecResponse;
@@ -165,7 +327,9 @@ export async function createJobFor(
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.jobPda) {
     throw new Error(
-      data.error || data.message || `Failed to create job via relayer (${res.status})`
+      data.error ||
+        data.message ||
+        `Failed to create job via relayer (${res.status})`
     );
   }
 
@@ -181,10 +345,13 @@ export async function confirmJobFunding(
   delayMs = 2000
 ): Promise<ConfirmFundingResponse> {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const res = await fetch(`${BACKEND_URL}/api/jobs/${jobPda}/confirm-funding`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-    });
+    const res = await fetch(
+      `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/confirm-funding`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      }
+    );
 
     const data = (await res.json().catch(() => ({}))) as ConfirmFundingResponse;
 
@@ -218,19 +385,26 @@ export async function linkJobSpec(
   jobPda: string,
   specPayload: { specId?: string; specHash: number[] | string }
 ): Promise<LinkSpecResponse> {
-  const res = await fetch(`${BACKEND_URL}/api/jobs/${jobPda}/link-spec`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(specPayload),
-  });
+  const res = await fetch(
+    `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/link-spec`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(specPayload),
+    }
+  );
 
   const data = await res.json().catch(() => ({}));
 
   if (res.status === 404) {
-    throw new Error("Job PDA not found on-chain yet (404). Wait a moment and retry.");
+    throw new Error(
+      "Job PDA not found on-chain yet (404). Wait a moment and retry."
+    );
   }
   if (res.status === 409) {
-    throw new Error("Spec hash mismatch (409): spec does not match on-chain job.specHash.");
+    throw new Error(
+      "Spec hash mismatch (409): spec does not match on-chain job.specHash."
+    );
   }
   if (!res.ok || !data.verified) {
     throw new Error(data.error || "Spec verification failed.");
@@ -243,10 +417,13 @@ export async function linkJobSpec(
  * Triggers or retries AI evaluation for a Submitted job (B14 / B15).
  */
 export async function triggerJobEvaluation(jobPda: string): Promise<void> {
-  const res = await fetch(`${BACKEND_URL}/api/jobs/${jobPda}/evaluate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-  });
+  const res = await fetch(
+    `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/evaluate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    }
+  );
 
   if (res.status === 409) {
     const err = await res.json().catch(() => ({}));
@@ -290,12 +467,23 @@ export async function estimateJobPrice(payload: {
   const text = `${payload.title} ${payload.description}`.toLowerCase();
   let baseSol = 1.0;
 
-  if (/(audit|security|smart contract|anchor|token-2022|zk|rust)/.test(text)) baseSol += 1.5;
-  if (/(indexer|backend|api|database|postgres|webhook|pipeline)/.test(text)) baseSol += 0.8;
-  if (/(frontend|ui|dashboard|next\.js|react|wallet)/.test(text)) baseSol += 0.6;
-  if (/(test|unit test|integration|ci|deploy)/.test(text)) baseSol += 0.4;
+  if (/(audit|security|smart contract|anchor|token-2022|zk|rust)/.test(text)) {
+    baseSol += 1.5;
+  }
+  if (/(indexer|backend|api|database|postgres|webhook|pipeline)/.test(text)) {
+    baseSol += 0.8;
+  }
+  if (/(frontend|ui|dashboard|next\.js|react|wallet)/.test(text)) {
+    baseSol += 0.6;
+  }
+  if (/(test|unit test|integration|ci|deploy)/.test(text)) {
+    baseSol += 0.4;
+  }
 
-  const wordBonus = Math.min(1.0, Math.floor(text.split(/\s+/).length / 25) * 0.25);
+  const wordBonus = Math.min(
+    1.0,
+    Math.floor(text.split(/\s+/).length / 25) * 0.25
+  );
   const recommendedSol = Number((baseSol + wordBonus).toFixed(2));
   const minSol = Number(Math.max(0.2, recommendedSol * 0.7).toFixed(2));
   const maxSol = Number((recommendedSol * 1.4).toFixed(2));
@@ -329,7 +517,11 @@ export async function evaluateSellerRate(payload: {
 
   const deltaPercent =
     estimate.recommendedSol > 0
-      ? Math.round(((payload.offeredSol - estimate.recommendedSol) / estimate.recommendedSol) * 100)
+      ? Math.round(
+          ((payload.offeredSol - estimate.recommendedSol) /
+            estimate.recommendedSol) *
+            100
+        )
       : 0;
 
   if (payload.offeredSol < estimate.minSol) {

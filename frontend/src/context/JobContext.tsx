@@ -29,7 +29,9 @@ interface JobsContextValue {
   records: JobRecord[];
   isLoaded: boolean;
   isLiveChain: boolean;
+  lastTxSignature: string | null;
   getJobByPda: (pda: string) => JobRecord | undefined;
+  refreshJobOnChain: (pda: string) => Promise<void>;
   createJob: (
     title: string,
     description: string,
@@ -45,10 +47,11 @@ interface JobsContextValue {
     sellerAddress?: string
   ) => Promise<JobRecord>;
   updateJobPrice: (pda: string, nextAmountSol: number) => void;
-  submitWork: (pda: string, deliverableUri: string) => void;
+  submitWork: (pda: string, deliverableUri: string) => Promise<string | undefined>;
   recordVerdict: (pda: string, verdict: Verdict, nextStatus?: JobStatus) => void;
   approveJob: (pda: string) => void;
-  disputeJob: (pda: string, reason?: string) => void;
+  disputeJob: (pda: string, reason?: string) => Promise<string | undefined>;
+  finalizeJob: (pda: string) => Promise<string | undefined>;
   resolveDispute: (pda: string, clientBps: number) => void;
   resetDemoData: () => void;
 }
@@ -121,6 +124,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
 
   const [records, setRecords] = useState<JobRecord[]>([]);
   const [isLoaded, setIsLoaded] = useState(false);
+  const [lastTxSignature, setLastTxSignature] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -148,6 +152,26 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
 
   const getJobByPda = (pda: string) => records.find((r) => r.pda === pda);
 
+  const refreshJobOnChain = async (pda: string): Promise<void> => {
+    if (!isReady || !program || !pda) return;
+    try {
+      const jobPubkey = new PublicKey(pda);
+      const accountNamespace = program.account as Record<
+        string,
+        { fetch: (addr: PublicKey) => Promise<Record<string, unknown>> }
+      >;
+      if (!accountNamespace.job) return;
+      const fetchedRaw = await accountNamespace.job.fetch(jobPubkey).catch(() => null);
+      if (!fetchedRaw) return;
+      const normalized = normalizeOnChainJob(fetchedRaw);
+      setRecords((prev) =>
+        prev.map((r) => (r.pda === pda ? { ...r, job: normalized } : r))
+      );
+    } catch {
+      // Non-on-chain or mock PDA; ignore
+    }
+  };
+
   const createJob = async (
     title: string,
     description: string,
@@ -172,9 +196,14 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
       const [vaultPda] = deriveVaultPda(jobPda);
       const freelancerPubkey = new PublicKey(sellerAddress);
 
-      await (program.methods as Record<string, (...args: unknown[]) => {
-        accounts: (accs: Record<string, PublicKey>) => { rpc: () => Promise<string> };
-      }>)
+      const txSig = await (
+        program.methods as Record<
+          string,
+          (...args: unknown[]) => {
+            accounts: (accs: Record<string, PublicKey>) => { rpc: () => Promise<string> };
+          }
+        >
+      )
         .createJob(jobIdBn, new BN(lamports), specHashBytes)
         .accounts({
           client: publicKey,
@@ -184,6 +213,8 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
           systemProgram: SystemProgram.programId,
         })
         .rpc();
+
+      setLastTxSignature(txSig);
 
       const accountNamespace = program.account as Record<
         string,
@@ -224,6 +255,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         title,
         description,
         job: normalizedJob,
+        txSignature: txSig,
       };
 
       setRecords((prev) => [newRecord, ...prev]);
@@ -274,7 +306,6 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     const disputeWindowSecs = 300;
     const deadline = now + 86400;
 
-    // 1. Upload written spec and get specId + canonical specHash
     const { specId, specHash } = await postJobSpec({
       title,
       description,
@@ -282,7 +313,6 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     });
     const specHashBytes = to32ByteArray(specHash);
 
-    // 2. Ask backend relayer to create the job PDA via create_job_for
     const createdFor = await createJobFor({
       client: clientPollarAddress,
       freelancer: sellerAddress,
@@ -298,7 +328,6 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         ? createdFor.jobId
         : records.reduce((max, r) => Math.max(max, Number(r.job.jobId) || 0), 100) + 1;
 
-    // 3. Pay escrow using Pollar sendPayment with exact integer lamports string
     const outcome = await sendPayment({
       chain: "SOLANA",
       destination: jobPdaStr,
@@ -309,16 +338,18 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
       throw new Error(outcome.message || outcome.code || "Pollar payment failed.");
     }
 
-    // 4. Confirm funding with retries (~5x, 2s apart on 409 / NOT_FUNDED)
-    await confirmJobFunding(jobPdaStr, 5, 2000);
+    if (outcome.hash) {
+      setLastTxSignature(outcome.hash);
+    }
 
-    // 5. Link spec to confirmed job PDA
+    await confirmJobFunding(jobPdaStr, 5, 2000);
     await linkJobSpec(jobPdaStr, { specId, specHash }).catch(() => {});
 
     const newRecord: JobRecord = {
       pda: jobPdaStr,
       title,
       description,
+      txSignature: outcome.hash ?? null,
       job: {
         jobId: resolvedJobId,
         client: clientPollarAddress,
@@ -364,7 +395,10 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     );
   };
 
-  const submitWork = (pda: string, deliverableUri: string) => {
+  const submitWork = async (
+    pda: string,
+    deliverableUri: string
+  ): Promise<string | undefined> => {
     const now = Math.floor(Date.now() / 1000);
     setRecords((prev) =>
       prev.map((r) =>
@@ -381,6 +415,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
           : r
       )
     );
+    return undefined;
   };
 
   const recordVerdict = (pda: string, verdict: Verdict, nextStatus?: JobStatus) => {
@@ -416,7 +451,10 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     );
   };
 
-  const disputeJob = (pda: string, reason?: string) => {
+  const disputeJob = async (
+    pda: string,
+    reason?: string
+  ): Promise<string | undefined> => {
     setRecords((prev) =>
       prev.map((r) =>
         r.pda === pda
@@ -432,6 +470,16 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
           : r
       )
     );
+    return undefined;
+  };
+
+  const finalizeJob = async (pda: string): Promise<string | undefined> => {
+    setRecords((prev) =>
+      prev.map((r) =>
+        r.pda === pda ? { ...r, job: { ...r.job, status: "Released" } } : r
+      )
+    );
+    return undefined;
   };
 
   const resolveDispute = (pda: string, clientBps: number) => {
@@ -455,7 +503,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         records,
         isLoaded,
         isLiveChain: isReady,
+        lastTxSignature,
         getJobByPda,
+        refreshJobOnChain,
         createJob,
         createJobWithPollar,
         updateJobPrice,
@@ -463,6 +513,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         recordVerdict,
         approveJob,
         disputeJob,
+        finalizeJob,
         resolveDispute,
         resetDemoData,
       }}

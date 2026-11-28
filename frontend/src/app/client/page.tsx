@@ -10,11 +10,13 @@ import { estimateJobPrice, PriceEstimateResponse } from "../../lib/api";
 const FALLBACK_SOL_USD = 150;
 
 export default function ClientPortalPage() {
-  const { records, isLoaded, createJobWithPollar } = useJobs();
+  const { records, isLoaded, createJob, createJobWithPollar } = useJobs();
   const {
     role,
     walletAddress,
     pollarAddress,
+    phantomAddress,
+    isPhantomConnected,
     isReady,
     isPollarVerified,
     loginAsDemo,
@@ -29,14 +31,17 @@ export default function ClientPortalPage() {
   const [createError, setCreateError] = useState<string | null>(null);
 
   const [isEstimating, setIsEstimating] = useState(false);
-  const [priceEstimate, setPriceEstimate] = useState<PriceEstimateResponse | null>(null);
+  const [priceEstimate, setPriceEstimate] =
+    useState<PriceEstimateResponse | null>(null);
 
   const [solUsdRate, setSolUsdRate] = useState<number>(FALLBACK_SOL_USD);
   const [isLiveRate, setIsLiveRate] = useState<boolean>(false);
 
   useEffect(() => {
     let active = true;
-    fetch("https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd")
+    fetch(
+      "https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd"
+    )
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         const price = data?.solana?.usd;
@@ -52,16 +57,25 @@ export default function ClientPortalPage() {
   }, []);
 
   if (!isReady || !isLoaded) {
-    return <div className="text-sm text-slate-500">Loading Client Portal...</div>;
+    return (
+      <div className="text-sm text-slate-500">Loading Client Portal...</div>
+    );
   }
 
   const parsedSol = parseFloat(amountSol);
-  const validSol = !Number.isNaN(parsedSol) && parsedSol > 0 ? parsedSol : 0;
+  const validSol =
+    !Number.isNaN(parsedSol) && parsedSol > 0 ? parsedSol : 0;
   const usdEstimate = validSol * solUsdRate;
 
-  const isLowball = priceEstimate !== null && validSol < priceEstimate.minSol;
-  const isHighball = priceEstimate !== null && validSol > priceEstimate.maxSol;
+  const isLowball =
+    priceEstimate !== null && validSol < priceEstimate.minSol;
+  const isHighball =
+    priceEstimate !== null && validSol > priceEstimate.maxSol;
   const isOutOfBounds = isLowball || isHighball;
+
+  const canPayWithPollar = Boolean(pollarAddress && isPollarVerified);
+  const canCreateWithPhantom = Boolean(isPhantomConnected && phantomAddress);
+  const canFundEscrow = canPayWithPollar || canCreateWithPhantom;
 
   const validateScopeAndBounds = (): boolean => {
     if (!title.trim()) {
@@ -70,13 +84,21 @@ export default function ClientPortalPage() {
     }
     if (isLowball && priceEstimate) {
       setCreateError(
-        `Lowball protection: Amount (${validSol.toFixed(2)} SOL) is below the AI minimum of ${priceEstimate.minSol.toFixed(2)} SOL.`
+        `Lowball protection: Amount (${validSol.toFixed(
+          2
+        )} SOL) is below the AI minimum of ${priceEstimate.minSol.toFixed(
+          2
+        )} SOL.`
       );
       return false;
     }
     if (isHighball && priceEstimate) {
       setCreateError(
-        `Highball protection: Amount (${validSol.toFixed(2)} SOL) exceeds the AI maximum of ${priceEstimate.maxSol.toFixed(2)} SOL.`
+        `Highball protection: Amount (${validSol.toFixed(
+          2
+        )} SOL) exceeds the AI maximum of ${priceEstimate.maxSol.toFixed(
+          2
+        )} SOL.`
       );
       return false;
     }
@@ -85,7 +107,9 @@ export default function ClientPortalPage() {
 
   const handleGetAiEstimate = async () => {
     if (!title.trim() && !description.trim()) {
-      setCreateError("Enter a job title or acceptance criteria first so AI can price the scope.");
+      setCreateError(
+        "Enter a job title or acceptance criteria first so AI can price the scope."
+      );
       return;
     }
     setCreateError(null);
@@ -111,11 +135,15 @@ export default function ClientPortalPage() {
     (r) =>
       r.job.client === activeClientWallet ||
       r.job.client === DEMO_WALLETS.client ||
+      (pollarAddress && r.job.client === pollarAddress) ||
+      (phantomAddress && r.job.client === phantomAddress) ||
       (role === "seller" && r.job.client === DEMO_WALLETS.seller)
   );
 
   const lockedLamports = clientJobs
-    .filter((r) => !["Released", "Refunded", "Cancelled"].includes(r.job.status))
+    .filter(
+      (r) => !["Released", "Refunded", "Cancelled"].includes(r.job.status)
+    )
     .reduce((sum, r) => sum + r.job.amount, 0);
 
   const handlePayEscrowWithPollar = async (e: React.FormEvent) => {
@@ -123,11 +151,15 @@ export default function ClientPortalPage() {
     if (isSubmitting || !validateScopeAndBounds()) return;
 
     if (!pollarAddress) {
-      setCreateError("Connect a Pollar Solana wallet on /login to pay escrow with Pollar.");
+      setCreateError(
+        "Connect a Pollar Solana wallet on /login to pay escrow with Pollar."
+      );
       return;
     }
     if (!isPollarVerified) {
-      setCreateError("Pollar session is not verified yet. Complete verification before paying.");
+      setCreateError(
+        "Pollar session is not verified yet. Complete verification before paying."
+      );
       return;
     }
 
@@ -148,7 +180,11 @@ export default function ClientPortalPage() {
       setDescription("");
       setPriceEstimate(null);
       setCreatedBanner(
-        `Paid & confirmed Job #${created.job.jobId} via Pollar (${validSol.toFixed(2)} SOL locked in PDA ${created.pda.slice(0, 6)}...${created.pda.slice(-4)}).`
+        `Paid & confirmed Job #${created.job.jobId} via Pollar (${validSol.toFixed(
+          2
+        )} SOL locked in PDA ${created.pda.slice(0, 6)}...${created.pda.slice(
+          -4
+        )}).`
       );
       setTimeout(() => setCreatedBanner(null), 6000);
     } catch (err) {
@@ -160,7 +196,44 @@ export default function ClientPortalPage() {
     }
   };
 
-  const canPayWithPollar = Boolean(pollarAddress && isPollarVerified);
+  const handleCreateWithPhantom = async () => {
+    if (isSubmitting || !validateScopeAndBounds()) return;
+
+    if (!canCreateWithPhantom || !phantomAddress) {
+      setCreateError(
+        "Connect your Phantom wallet first to create and fund escrow directly via Anchor."
+      );
+      return;
+    }
+
+    setCreateError(null);
+    setCreatedBanner(null);
+    setIsSubmitting(true);
+
+    try {
+      if (!role) loginAsDemo("client");
+      const created = await createJob(
+        title.trim(),
+        description.trim() || "Written acceptance criteria attached.",
+        validSol || 1
+      );
+      setTitle("");
+      setDescription("");
+      setPriceEstimate(null);
+      setCreatedBanner(
+        `Created Job #${created.job.jobId} with Phantom (${validSol.toFixed(
+          2
+        )} SOL in PDA ${created.pda.slice(0, 6)}...${created.pda.slice(-4)}).`
+      );
+      setTimeout(() => setCreatedBanner(null), 6000);
+    } catch (err) {
+      setCreateError(
+        err instanceof Error ? err.message : "Phantom escrow creation failed."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -170,16 +243,19 @@ export default function ClientPortalPage() {
             Client Portal (Customer)
           </h1>
           <p className="text-sm text-slate-600">
-            Fund non-custodial Solana escrows with Pollar, inspect AI verdicts, or dispute timed-out reviews.
+            Fund non-custodial Solana escrows with Pollar or Phantom, inspect AI
+            verdicts, or dispute timed-out reviews.
           </p>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-right shadow-xs">
-          <div className="text-xs font-medium text-slate-500">Active Escrow Locked</div>
-          <div className="text-xl font-bold text-indigo-600 tabular-nums">
+          <div className="text-xs font-medium text-slate-500">
+            Active Escrow Locked
+          </div>
+          <div className="text-xl font-bold tabular-nums text-indigo-600">
             {(lockedLamports / 1_000_000_000).toFixed(2)} SOL
           </div>
-          <div className="text-xs text-slate-500 tabular-nums">
+          <div className="text-xs tabular-nums text-slate-500">
             ≈ ${((lockedLamports / 1_000_000_000) * solUsdRate).toFixed(2)} USD
           </div>
         </div>
@@ -188,20 +264,23 @@ export default function ClientPortalPage() {
       {/* Create & Fund Escrow Form */}
       <form
         onSubmit={handlePayEscrowWithPollar}
-        className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4"
+        className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-semibold text-slate-900">
             Create &amp; Fund New Escrow Job
           </h2>
           <span className="text-xs text-slate-500">
-            1 SOL ≈ ${solUsdRate.toFixed(2)} USD{isLiveRate ? "" : " (est.)"}
+            1 SOL ≈ ${solUsdRate.toFixed(2)} USD
+            {isLiveRate ? "" : " (est.)"}
           </span>
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-slate-700">Job Title</label>
+            <label className="block text-xs font-medium text-slate-700">
+              Job Title
+            </label>
             <input
               type="text"
               required
@@ -239,13 +318,13 @@ export default function ClientPortalPage() {
                 disabled={isSubmitting}
                 value={amountSol}
                 onChange={(e) => setAmountSol(e.target.value)}
-                className={`w-full rounded-lg border py-2 pl-3 pr-24 text-sm text-slate-900 tabular-nums focus:outline-none disabled:bg-slate-50 disabled:text-slate-400 ${
+                className={`w-full rounded-lg border py-2 pl-3 pr-24 text-sm tabular-nums text-slate-900 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400 ${
                   isOutOfBounds
                     ? "border-red-400 bg-red-50/30 focus:border-red-500"
                     : "border-slate-300 focus:border-indigo-500"
                 }`}
               />
-              <span className="pointer-events-none absolute right-2.5 rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 tabular-nums">
+              <span className="pointer-events-none absolute right-2.5 rounded bg-slate-100 px-2 py-0.5 text-xs font-medium tabular-nums text-slate-600">
                 ≈ ${usdEstimate.toFixed(2)}
               </span>
             </div>
@@ -272,7 +351,7 @@ export default function ClientPortalPage() {
         {/* AI Recommended Price Guardrail Banner */}
         {priceEstimate && (
           <div
-            className={`rounded-lg border p-3.5 text-xs space-y-2 ${
+            className={`space-y-2 rounded-lg border p-3.5 text-xs ${
               isOutOfBounds
                 ? "border-red-200 bg-red-50/70 text-red-900"
                 : "border-indigo-200 bg-indigo-50/60 text-slate-800"
@@ -281,10 +360,10 @@ export default function ClientPortalPage() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="rounded-full bg-indigo-600 px-2 py-0.5 text-[11px] font-semibold text-white">
-                  AI Recommended: {priceEstimate.recommendedSol.toFixed(2)} SOL (≈ $
-                  {(priceEstimate.recommendedSol * solUsdRate).toFixed(2)})
+                  AI Recommended: {priceEstimate.recommendedSol.toFixed(2)} SOL
+                  (≈ ${(priceEstimate.recommendedSol * solUsdRate).toFixed(2)})
                 </span>
-                <span className="font-medium text-slate-600 tabular-nums">
+                <span className="font-medium tabular-nums text-slate-600">
                   Allowed Fair Band: {priceEstimate.minSol.toFixed(2)} –{" "}
                   {priceEstimate.maxSol.toFixed(2)} SOL
                 </span>
@@ -297,7 +376,7 @@ export default function ClientPortalPage() {
                     setAmountSol(priceEstimate.recommendedSol.toFixed(2));
                     setCreateError(null);
                   }}
-                  className="rounded bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 border border-indigo-200 hover:bg-indigo-50"
+                  className="rounded border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50"
                 >
                   Snap to {priceEstimate.recommendedSol.toFixed(2)} SOL
                 </button>
@@ -308,24 +387,29 @@ export default function ClientPortalPage() {
 
             {isLowball && (
               <p className="font-semibold text-red-700">
-                Lowball blocked: Please offer at least {priceEstimate.minSol.toFixed(2)} SOL for this scope.
+                Lowball blocked: Please offer at least{" "}
+                {priceEstimate.minSol.toFixed(2)} SOL for this scope.
               </p>
             )}
             {isHighball && (
               <p className="font-semibold text-red-700">
-                Highball blocked: Cap escrow at {priceEstimate.maxSol.toFixed(2)} SOL or expand the acceptance criteria.
+                Highball blocked: Cap escrow at {priceEstimate.maxSol.toFixed(2)}{" "}
+                SOL or expand the acceptance criteria.
               </p>
             )}
           </div>
         )}
 
-        {!canPayWithPollar && (
+        {!canFundEscrow && (
           <p className="text-xs text-slate-500">
-            Sign in with Pollar and verify your session on{" "}
-            <Link href="/login" className="font-semibold text-blue-600 hover:underline">
+            Connect Phantom in the top bar or sign in with Pollar on{" "}
+            <Link
+              href="/login"
+              className="font-semibold text-blue-600 hover:underline"
+            >
               /login
             </Link>{" "}
-            to pay escrow with Pollar.
+            to fund escrow.
           </p>
         )}
 
@@ -354,6 +438,15 @@ export default function ClientPortalPage() {
                 {isEstimating ? "Analyzing Scope..." : "Check AI Fair Price"}
               </button>
             )}
+
+            <button
+              type="button"
+              disabled={isSubmitting || isOutOfBounds || !canCreateWithPhantom}
+              onClick={handleCreateWithPhantom}
+              className="rounded-lg border border-purple-300 bg-purple-50 px-4 py-2 text-sm font-semibold text-purple-900 shadow-xs hover:bg-purple-100 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {isSubmitting ? "Creating..." : "Create with Phantom"}
+            </button>
 
             <button
               type="submit"
@@ -388,8 +481,12 @@ export default function ClientPortalPage() {
             >
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-xs text-slate-400">#{rec.job.jobId}</span>
-                  <h3 className="text-base font-semibold text-slate-900">{rec.title}</h3>
+                  <span className="font-mono text-xs text-slate-400">
+                    #{rec.job.jobId}
+                  </span>
+                  <h3 className="text-base font-semibold text-slate-900">
+                    {rec.title}
+                  </h3>
                   <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
                     {rec.job.status}
                   </span>
@@ -404,7 +501,7 @@ export default function ClientPortalPage() {
 
               <div className="flex items-center gap-4">
                 <div className="text-right">
-                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                  <div className="text-sm font-bold tabular-nums text-slate-900">
                     {jobSol.toFixed(2)} SOL{" "}
                     <span className="text-xs font-normal text-slate-500">
                       (≈ ${(jobSol * solUsdRate).toFixed(2)})
