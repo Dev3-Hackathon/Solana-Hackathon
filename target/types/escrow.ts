@@ -5,7 +5,7 @@
  * IDL can be found at `target/idl/escrow.json`.
  */
 export type Escrow = {
-  "address": "3KmsQFECaHRTRWUY2SJEtxAHWopP3bqoSVrcECDvMBWz",
+  "address": "7UDkjnY69veXxyVm8DkSbfKgMz1jd4w7M3geonDAmiZu",
   "metadata": {
     "name": "escrow",
     "version": "0.1.0",
@@ -337,6 +337,42 @@ export type Escrow = {
       "args": []
     },
     {
+      "name": "disputeFor",
+      "docs": [
+        "Relayer path: arbiter escalates a dispute on behalf of client or freelancer.",
+        "Enforces the exact same status and dispute-window checks as `dispute`."
+      ],
+      "discriminator": [
+        85,
+        212,
+        67,
+        112,
+        48,
+        54,
+        204,
+        94
+      ],
+      "accounts": [
+        {
+          "name": "arbiter",
+          "signer": true,
+          "relations": [
+            "job"
+          ]
+        },
+        {
+          "name": "job",
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "by",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
       "name": "finalize",
       "docs": [
         "Anyone can settle once the window has passed with no dispute."
@@ -516,6 +552,52 @@ export type Escrow = {
       "accounts": [
         {
           "name": "freelancer",
+          "signer": true,
+          "relations": [
+            "job"
+          ]
+        },
+        {
+          "name": "job",
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "deliverableUri",
+          "type": "string"
+        },
+        {
+          "name": "deliverableHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "submitWorkFor",
+      "docs": [
+        "Relayer path: arbiter submits work on behalf of a freelancer whose wallet",
+        "cannot sign program calls (e.g. Pollar embedded wallet). Accepts Funded or",
+        "Accepted jobs so no separate accept_job signature is required."
+      ],
+      "discriminator": [
+        42,
+        22,
+        29,
+        231,
+        84,
+        16,
+        153,
+        34
+      ],
+      "accounts": [
+        {
+          "name": "arbiter",
           "signer": true,
           "relations": [
             "job"

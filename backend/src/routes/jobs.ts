@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { randomUUID } from "node:crypto";
 import {
   AiServiceResponseError,
   AiServiceTimeoutError,
@@ -16,14 +17,22 @@ import {
   isInvalidStatusAnchorError,
   resolveOnChainVerdict,
 } from "../evaluate";
+import { fetchDeliverable } from "../fetcher";
 import { sha256Hex } from "../hash";
 import { HttpError, parseBody, requirePubkey } from "../http";
 import {
   confirmFundingOnChain,
   createJobForOnChain,
+  disputeForOnChain,
+  finalizeOnChain,
   getJob,
+  isDeadlinePassedAnchorError,
   isNotFundedAnchorError,
+  isReviewNotTimedOutAnchorError,
+  isWindowClosedAnchorError,
+  isWindowOpenAnchorError,
   proposeVerdictOnChain,
+  submitWorkForOnChain,
 } from "../solana";
 import { z } from "zod";
 
@@ -165,6 +174,203 @@ jobsRouter.post("/jobs/:jobPda/confirm-funding", async (req, res) => {
 
   console.log(`[confirm-funding] ${jobPda} marked funded (tx: ${txSignature})`);
   res.json({ status: "funded", txSignature });
+});
+
+// GET /api/jobs/:jobPda — decoded on-chain job state
+jobsRouter.get("/jobs/:jobPda", async (req, res) => {
+  const jobPda = requirePubkey(req.params.jobPda);
+  const job = await getJob(jobPda);
+  res.json({ job });
+});
+
+const submitWorkForSchema = z.object({
+  url: z.string().trim().min(1).max(2000),
+  wallet: z.string().trim().min(32).max(64),
+});
+
+// POST /api/jobs/:jobPda/submit-for (Relayer deliverable snapshot + submit_work_for)
+jobsRouter.post("/jobs/:jobPda/submit-for", async (req, res) => {
+  const jobPda = requirePubkey(req.params.jobPda);
+  const body = parseBody(submitWorkForSchema, req.body);
+  const wallet = requirePubkey(body.wallet);
+
+  const job = await getJob(jobPda);
+  if (wallet !== job.freelancer) {
+    throw new HttpError(
+      403,
+      "UNAUTHORIZED",
+      "Only the assigned freelancer can submit work for this job"
+    );
+  }
+  if (job.status !== "funded" && job.status !== "accepted") {
+    throw new HttpError(
+      409,
+      "INVALID_JOB_STATUS",
+      `Job must be in 'funded' or 'accepted' status to submit work (current: '${job.status}')`
+    );
+  }
+
+  const fetched = await fetchDeliverable(body.url);
+  const deliverableHash = sha256Hex(fetched.content);
+  const snapshotId = randomUUID();
+
+  db.prepare(
+    `INSERT INTO snapshots (id, job_pda, source_url, content, sha256, content_type)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(snapshotId, jobPda, body.url, fetched.content, deliverableHash, fetched.contentType);
+
+  const deliverableUri = `${env.BACKEND_PUBLIC_URL.replace(/\/+$/, "")}/api/deliverables/${snapshotId}`;
+
+  let txSignature: string;
+  try {
+    txSignature = await submitWorkForOnChain(jobPda, deliverableUri, deliverableHash);
+  } catch (err) {
+    if (isInvalidStatusAnchorError(err)) {
+      throw new HttpError(
+        409,
+        "INVALID_JOB_STATUS",
+        "Job is no longer in 'funded' or 'accepted' status"
+      );
+    }
+    if (isDeadlinePassedAnchorError(err)) {
+      throw new HttpError(409, "DEADLINE_PASSED", "Job deadline has already passed");
+    }
+    throw new HttpError(
+      502,
+      "TX_FAILED",
+      `Failed to submit submit_work_for on-chain: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const updatedJob = await getJob(jobPda).catch(() => ({
+    ...job,
+    status: "submitted" as const,
+    deliverableUri,
+    deliverableHash,
+  }));
+
+  console.log(`[submit-for] ${jobPda} submitted by ${wallet} (tx: ${txSignature})`);
+  res.json({
+    ok: true,
+    txSignature,
+    deliverableUri,
+    deliverableHash,
+    job: updatedJob,
+  });
+});
+
+const disputeForSchema = z.object({
+  by: z.string().trim().min(32).max(64),
+  reason: z.string().trim().min(1).max(1000).optional(),
+});
+
+// POST /api/jobs/:jobPda/dispute-for (Relayer dispute escalation)
+jobsRouter.post("/jobs/:jobPda/dispute-for", async (req, res) => {
+  const jobPda = requirePubkey(req.params.jobPda);
+  const body = parseBody(disputeForSchema, req.body);
+  const by = requirePubkey(body.by);
+
+  const job = await getJob(jobPda);
+  if (by !== job.client && by !== job.freelancer) {
+    throw new HttpError(
+      403,
+      "UNAUTHORIZED",
+      "Only the client or freelancer can dispute this job"
+    );
+  }
+  if (job.status !== "verdictProposed" && job.status !== "submitted") {
+    throw new HttpError(
+      409,
+      "INVALID_JOB_STATUS",
+      `Job must be in 'verdictProposed' or 'submitted' status to dispute (current: '${job.status}')`
+    );
+  }
+
+  let txSignature: string;
+  try {
+    txSignature = await disputeForOnChain(jobPda, by);
+  } catch (err) {
+    if (isWindowClosedAnchorError(err)) {
+      throw new HttpError(409, "WINDOW_CLOSED", "Dispute window has already closed");
+    }
+    if (isReviewNotTimedOutAnchorError(err)) {
+      throw new HttpError(
+        409,
+        "REVIEW_NOT_TIMED_OUT",
+        "No verdict yet, but the review timeout has not passed"
+      );
+    }
+    if (isInvalidStatusAnchorError(err)) {
+      throw new HttpError(
+        409,
+        "INVALID_JOB_STATUS",
+        "Job is no longer in a disputable status"
+      );
+    }
+    throw new HttpError(
+      502,
+      "TX_FAILED",
+      `Failed to submit dispute_for on-chain: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  if (body.reason) {
+    db.prepare(
+      `INSERT INTO dispute_notes (job_pda, wallet, reason) VALUES (?, ?, ?)`
+    ).run(jobPda, by, body.reason);
+  }
+
+  const updatedJob = await getJob(jobPda).catch(() => ({
+    ...job,
+    status: "disputed" as const,
+    disputedBy: by,
+  }));
+
+  console.log(`[dispute-for] ${jobPda} disputed by ${by} (tx: ${txSignature})`);
+  res.json({ ok: true, txSignature, job: updatedJob });
+});
+
+// POST /api/jobs/:jobPda/finalize (Permissionless settlement relayed by arbiter)
+jobsRouter.post("/jobs/:jobPda/finalize", async (req, res) => {
+  const jobPda = requirePubkey(req.params.jobPda);
+
+  const job = await getJob(jobPda);
+  if (job.status !== "verdictProposed") {
+    throw new HttpError(
+      409,
+      "INVALID_JOB_STATUS",
+      `Job must be in 'verdictProposed' status to finalize (current: '${job.status}')`
+    );
+  }
+
+  let txSignature: string;
+  try {
+    txSignature = await finalizeOnChain(jobPda, job.client, job.freelancer);
+  } catch (err) {
+    if (isWindowOpenAnchorError(err)) {
+      throw new HttpError(409, "WINDOW_OPEN", "Dispute window is still open");
+    }
+    if (isInvalidStatusAnchorError(err)) {
+      throw new HttpError(
+        409,
+        "INVALID_JOB_STATUS",
+        "Job is no longer in 'verdictProposed' status"
+      );
+    }
+    throw new HttpError(
+      502,
+      "TX_FAILED",
+      `Failed to submit finalize on-chain: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const updatedJob = await getJob(jobPda).catch(() => ({
+    ...job,
+    status: job.verdict === 1 ? ("released" as const) : ("refunded" as const),
+  }));
+
+  console.log(`[finalize] ${jobPda} settled on-chain (tx: ${txSignature})`);
+  res.json({ ok: true, txSignature, job: updatedJob });
 });
 
 // 3.6  POST /api/jobs/:jobPda/evaluate

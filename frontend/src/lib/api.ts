@@ -3,6 +3,10 @@ import { Verdict } from "../types";
 const BACKEND_URL =
   process.env.NEXT_PUBLIC_BACKEND_URL || "https://proofpay-backend-iujd.onrender.com";
 
+export function isMockPda(pda: string): boolean {
+  return !pda || pda.startsWith("JobPda") || pda.includes("Mock");
+}
+
 export interface JobReportResult {
   success: boolean;
   isTimeout: boolean;
@@ -103,6 +107,7 @@ export async function fetchJobOnChain(jobPda: string): Promise<{
   job?: Record<string, unknown>;
   txSignature?: string | null;
 } | null> {
+  if (isMockPda(jobPda)) return null;
   const res = await fetch(
     `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}`,
     {
@@ -236,6 +241,13 @@ export async function adminResolve(
  * Gracefully handles 404 REPORT_NOT_FOUND when a job was disputed after review timeout.
  */
 export async function fetchJobReport(jobPda: string): Promise<JobReportResult> {
+  if (isMockPda(jobPda)) {
+    return {
+      success: false,
+      isTimeout: false,
+      data: null,
+    };
+  }
   const res = await fetch(`${BACKEND_URL}/api/reports/${encodeURIComponent(jobPda)}`, {
     cache: "no-store",
   });
@@ -417,6 +429,7 @@ export async function linkJobSpec(
  * Triggers or retries AI evaluation for a Submitted job (B14 / B15).
  */
 export async function triggerJobEvaluation(jobPda: string): Promise<void> {
+  if (isMockPda(jobPda)) return;
   const res = await fetch(
     `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/evaluate`,
     {

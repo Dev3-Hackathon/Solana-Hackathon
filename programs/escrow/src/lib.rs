@@ -8,7 +8,7 @@ use anchor_lang::prelude::*;
 use anchor_lang::system_program;
 
 // Replaced automatically by `anchor keys sync`.
-declare_id!("3KmsQFECaHRTRWUY2SJEtxAHWopP3bqoSVrcECDvMBWz");
+declare_id!("7UDkjnY69veXxyVm8DkSbfKgMz1jd4w7M3geonDAmiZu");
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -236,6 +236,40 @@ pub mod escrow {
         Ok(())
     }
 
+    /// Relayer path: arbiter submits work on behalf of a freelancer whose wallet
+    /// cannot sign program calls (e.g. Pollar embedded wallet). Accepts Funded or
+    /// Accepted jobs so no separate accept_job signature is required.
+    pub fn submit_work_for(
+        ctx: Context<ArbiterAction>,
+        deliverable_uri: String,
+        deliverable_hash: [u8; 32],
+    ) -> Result<()> {
+        let job = &mut ctx.accounts.job;
+        require!(
+            job.status == JobStatus::Funded || job.status == JobStatus::Accepted,
+            ErrorCode::InvalidStatus
+        );
+        require!(
+            Clock::get()?.unix_timestamp <= job.deadline,
+            ErrorCode::DeadlinePassed
+        );
+        require!(
+            !deliverable_uri.is_empty() && deliverable_uri.len() <= MAX_URI_LEN,
+            ErrorCode::UriTooLong
+        );
+
+        job.deliverable_uri = deliverable_uri;
+        job.deliverable_hash = deliverable_hash;
+        job.submitted_at = Clock::get()?.unix_timestamp;
+        job.status = JobStatus::Submitted;
+
+        emit!(WorkSubmitted {
+            job: job.key(),
+            deliverable_hash,
+        });
+        Ok(())
+    }
+
     /// Arbiter (AI backend) proposes a verdict. Cannot move funds.
     /// pass/fail -> VerdictProposed (window starts). inconclusive -> Disputed.
     pub fn propose_verdict(
@@ -323,6 +357,42 @@ pub mod escrow {
         emit!(Disputed {
             job: job.key(),
             by: job.disputed_by,
+        });
+        Ok(())
+    }
+
+    /// Relayer path: arbiter escalates a dispute on behalf of client or freelancer.
+    /// Enforces the exact same status and dispute-window checks as `dispute`.
+    pub fn dispute_for(ctx: Context<ArbiterAction>, by: Pubkey) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let job = &mut ctx.accounts.job;
+        require!(
+            by == job.client || by == job.freelancer,
+            ErrorCode::Unauthorized
+        );
+        match job.status {
+            JobStatus::VerdictProposed => {
+                let closes_at = job
+                    .verdict_proposed_at
+                    .checked_add(job.dispute_window_secs)
+                    .ok_or(ErrorCode::MathOverflow)?;
+                require!(now < closes_at, ErrorCode::WindowClosed);
+            }
+            JobStatus::Submitted => {
+                let timeout_at = job
+                    .submitted_at
+                    .checked_add(job.dispute_window_secs)
+                    .ok_or(ErrorCode::MathOverflow)?;
+                require!(now >= timeout_at, ErrorCode::ReviewNotTimedOut);
+            }
+            _ => return err!(ErrorCode::InvalidStatus),
+        }
+
+        job.status = JobStatus::Disputed;
+        job.disputed_by = by;
+        emit!(Disputed {
+            job: job.key(),
+            by,
         });
         Ok(())
     }
@@ -510,6 +580,14 @@ pub struct FreelancerAction<'info> {
 
 #[derive(Accounts)]
 pub struct ProposeVerdict<'info> {
+    pub arbiter: Signer<'info>,
+    #[account(mut, has_one = arbiter @ ErrorCode::Unauthorized)]
+    pub job: Account<'info, Job>,
+}
+
+/// Shared by relayer instructions (submit_work_for, dispute_for).
+#[derive(Accounts)]
+pub struct ArbiterAction<'info> {
     pub arbiter: Signer<'info>,
     #[account(mut, has_one = arbiter @ ErrorCode::Unauthorized)]
     pub job: Account<'info, Job>,

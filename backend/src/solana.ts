@@ -201,7 +201,82 @@ export async function confirmFundingOnChain(jobPda: string): Promise<string> {
   return txSignature;
 }
 
+export async function submitWorkForOnChain(
+  jobPda: string,
+  deliverableUri: string,
+  deliverableHashHex: string
+): Promise<string> {
+  if (Buffer.byteLength(deliverableUri, "utf8") > 200) {
+    throw new HttpError(400, "URI_TOO_LONG", "deliverable_uri exceeds 200 bytes");
+  }
+
+  const program = getProgram();
+  const txSignature = await program.methods
+    .submitWorkFor(deliverableUri, Array.from(hexToBytes(deliverableHashHex)))
+    .accounts({
+      arbiter: arbiter.publicKey,
+      job: new PublicKey(jobPda),
+    })
+    .signers([arbiter])
+    .rpc();
+
+  return txSignature;
+}
+
+export async function disputeForOnChain(jobPda: string, by: string): Promise<string> {
+  const program = getProgram();
+  const txSignature = await program.methods
+    .disputeFor(new PublicKey(by))
+    .accounts({
+      arbiter: arbiter.publicKey,
+      job: new PublicKey(jobPda),
+    })
+    .signers([arbiter])
+    .rpc();
+
+  return txSignature;
+}
+
+export async function finalizeOnChain(
+  jobPda: string,
+  client: string,
+  freelancer: string
+): Promise<string> {
+  const program = getProgram();
+  const txSignature = await program.methods
+    .finalize()
+    .accounts({
+      job: new PublicKey(jobPda),
+      client: new PublicKey(client),
+      freelancer: new PublicKey(freelancer),
+    })
+    .signers([arbiter])
+    .rpc();
+
+  return txSignature;
+}
+
 export function isNotFundedAnchorError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return msg.includes("NotFunded") || msg.includes("does not hold the escrow amount yet");
+}
+
+export function isWindowOpenAnchorError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("WindowOpen") || msg.includes("Dispute window is still open");
+}
+
+export function isWindowClosedAnchorError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("WindowClosed") || msg.includes("Dispute window has closed");
+}
+
+export function isReviewNotTimedOutAnchorError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("ReviewNotTimedOut") || msg.includes("review timeout has not passed");
+}
+
+export function isDeadlinePassedAnchorError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("DeadlinePassed") || msg.includes("Deadline has passed");
 }

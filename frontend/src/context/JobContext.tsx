@@ -10,11 +10,17 @@ import {
   buildCriteriaArray,
   confirmJobFunding,
   createJobFor,
+  disputeFor,
+  fetchJobOnChain,
+  finalizeJobApi,
+  isMockPda,
   linkJobSpec,
   postJobSpec,
+  submitWorkFor,
+  triggerJobEvaluation,
 } from "../lib/api";
 import { useProgram } from "../hooks/useProgram";
-import { DEMO_WALLETS } from "./SessionContext";
+import { DEMO_WALLETS, useSession } from "./SessionContext";
 import escrowIdl from "../idl/escrow.json";
 
 const ESCROW_IDL = escrowIdl as unknown as Idl;
@@ -62,6 +68,10 @@ const STORAGE_KEY = "proofpay_jobs_v2";
 
 function toNum(val: unknown, fallback = 0): number {
   if (typeof val === "number") return val;
+  if (typeof val === "string" && val.trim() !== "") {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
   if (val && typeof (val as { toNumber?: () => number }).toNumber === "function") {
     return (val as { toNumber: () => number }).toNumber();
   }
@@ -69,7 +79,9 @@ function toNum(val: unknown, fallback = 0): number {
 }
 
 function parseAnchorStatus(rawStatus: unknown): JobStatus {
-  if (typeof rawStatus === "string") return rawStatus as JobStatus;
+  if (typeof rawStatus === "string" && rawStatus.length > 0) {
+    return (rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1)) as JobStatus;
+  }
   if (rawStatus && typeof rawStatus === "object") {
     const key = Object.keys(rawStatus)[0];
     if (key) {
@@ -120,6 +132,7 @@ function to32ByteArray(specHash: number[] | string): number[] {
 
 export function JobsProvider({ children }: { children: React.ReactNode }) {
   const { publicKey } = useWallet();
+  const { walletAddress, phantomAddress, pollarAddress } = useSession();
   const { program, isReady, deriveJobPda, deriveVaultPda } = useProgram(ESCROW_IDL);
 
   const [records, setRecords] = useState<JobRecord[]>([]);
@@ -153,22 +166,47 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
   const getJobByPda = (pda: string) => records.find((r) => r.pda === pda);
 
   const refreshJobOnChain = async (pda: string): Promise<void> => {
-    if (!isReady || !program || !pda) return;
+    if (!pda || isMockPda(pda)) return;
+    if (isReady && program) {
+      try {
+        const jobPubkey = new PublicKey(pda);
+        const accountNamespace = program.account as Record<
+          string,
+          { fetch: (addr: PublicKey) => Promise<Record<string, unknown>> }
+        >;
+        if (accountNamespace.job) {
+          const fetchedRaw = await accountNamespace.job.fetch(jobPubkey).catch(() => null);
+          if (fetchedRaw) {
+            const normalized = normalizeOnChainJob(fetchedRaw);
+            setRecords((prev) =>
+              prev.map((r) => (r.pda === pda ? { ...r, job: normalized } : r))
+            );
+            return;
+          }
+        }
+      } catch {
+        // Fall through to backend RPC lookup
+      }
+    }
+
     try {
-      const jobPubkey = new PublicKey(pda);
-      const accountNamespace = program.account as Record<
-        string,
-        { fetch: (addr: PublicKey) => Promise<Record<string, unknown>> }
-      >;
-      if (!accountNamespace.job) return;
-      const fetchedRaw = await accountNamespace.job.fetch(jobPubkey).catch(() => null);
-      if (!fetchedRaw) return;
-      const normalized = normalizeOnChainJob(fetchedRaw);
-      setRecords((prev) =>
-        prev.map((r) => (r.pda === pda ? { ...r, job: normalized } : r))
-      );
+      const backendRes = await fetchJobOnChain(pda);
+      if (backendRes?.job) {
+        const normalized = normalizeOnChainJob(backendRes.job);
+        setRecords((prev) =>
+          prev.map((r) =>
+            r.pda === pda
+              ? {
+                  ...r,
+                  job: normalized,
+                  txSignature: backendRes.txSignature ?? r.txSignature,
+                }
+              : r
+          )
+        );
+      }
     } catch {
-      // Non-on-chain or mock PDA; ignore
+      // Ignore if backend unavailable
     }
   };
 
@@ -400,6 +438,43 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     deliverableUri: string
   ): Promise<string | undefined> => {
     const now = Math.floor(Date.now() / 1000);
+    const existing = records.find((r) => r.pda === pda);
+
+    if (!isMockPda(pda)) {
+      const actingWallet =
+        existing?.job.freelancer ||
+        phantomAddress ||
+        pollarAddress ||
+        walletAddress ||
+        DEMO_WALLETS.seller;
+
+      const res = await submitWorkFor(pda, deliverableUri, actingWallet);
+      const txSig = res.txSignature ?? undefined;
+      if (txSig) setLastTxSignature(txSig);
+
+      const normalizedJob = res.job ? normalizeOnChainJob(res.job) : null;
+      setRecords((prev) =>
+        prev.map((r) =>
+          r.pda === pda
+            ? {
+                ...r,
+                txSignature: txSig ?? r.txSignature,
+                job: normalizedJob ?? {
+                  ...r.job,
+                  status: "Submitted",
+                  deliverableUri,
+                  submittedAt: now,
+                },
+              }
+            : r
+        )
+      );
+
+      // Only trigger AI evaluation after on-chain Submitted status is confirmed
+      triggerJobEvaluation(pda).catch(() => {});
+      return txSig;
+    }
+
     setRecords((prev) =>
       prev.map((r) =>
         r.pda === pda
@@ -455,12 +530,47 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     pda: string,
     reason?: string
   ): Promise<string | undefined> => {
+    const existing = records.find((r) => r.pda === pda);
+    const resolvedReason = reason || "Review timed out — escalated to Admin";
+
+    if (!isMockPda(pda)) {
+      const actingWallet =
+        walletAddress ||
+        phantomAddress ||
+        pollarAddress ||
+        existing?.job.client ||
+        DEMO_WALLETS.client;
+
+      const res = await disputeFor(pda, actingWallet, resolvedReason);
+      const txSig = res.txSignature ?? undefined;
+      if (txSig) setLastTxSignature(txSig);
+
+      const normalizedJob = res.job ? normalizeOnChainJob(res.job) : null;
+      setRecords((prev) =>
+        prev.map((r) =>
+          r.pda === pda
+            ? {
+                ...r,
+                disputeReason: resolvedReason,
+                txSignature: txSig ?? r.txSignature,
+                job: normalizedJob ?? {
+                  ...r.job,
+                  status: "Disputed",
+                  disputedBy: actingWallet,
+                },
+              }
+            : r
+        )
+      );
+      return txSig;
+    }
+
     setRecords((prev) =>
       prev.map((r) =>
         r.pda === pda
           ? {
               ...r,
-              disputeReason: reason || "Review timed out — escalated to Admin",
+              disputeReason: resolvedReason,
               job: {
                 ...r.job,
                 status: "Disputed",
@@ -474,6 +584,29 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
   };
 
   const finalizeJob = async (pda: string): Promise<string | undefined> => {
+    if (!isMockPda(pda)) {
+      const res = await finalizeJobApi(pda);
+      const txSig = res.txSignature ?? undefined;
+      if (txSig) setLastTxSignature(txSig);
+
+      const normalizedJob = res.job ? normalizeOnChainJob(res.job) : null;
+      setRecords((prev) =>
+        prev.map((r) =>
+          r.pda === pda
+            ? {
+                ...r,
+                txSignature: txSig ?? r.txSignature,
+                job: normalizedJob ?? {
+                  ...r.job,
+                  status: r.job.verdict === 2 ? "Refunded" : "Released",
+                },
+              }
+            : r
+        )
+      );
+      return txSig;
+    }
+
     setRecords((prev) =>
       prev.map((r) =>
         r.pda === pda ? { ...r, job: { ...r.job, status: "Released" } } : r
