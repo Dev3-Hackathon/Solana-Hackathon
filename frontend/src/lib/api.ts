@@ -3,6 +3,10 @@ import { Verdict } from "../types";
 const BACKEND_URL =
   process.env.NEXT_PUBLIC_BACKEND_URL || "https://proofpay-backend-iujd.onrender.com";
 
+export function isMockPda(pda: string): boolean {
+  return !pda || pda.startsWith("JobPda") || pda.includes("Mock");
+}
+
 export interface JobReportResult {
   success: boolean;
   isTimeout: boolean;
@@ -96,6 +100,80 @@ export function buildCriteriaArray(rawInput: string, fallbackTitle?: string): st
   return merged;
 }
 
+export interface BackendJobSummary {
+  pda: string;
+  title: string;
+  description: string;
+  criteria?: string[];
+  job: Record<string, unknown>;
+  verdict?: Verdict | null;
+  txSignature?: string | null;
+  disputeReason?: string | null;
+  disputeNotes?: Array<{ wallet: string; reason: string; createdAt: string }>;
+}
+
+export interface DisputeNote {
+  wallet: string;
+  reason: string;
+  createdAt: string;
+}
+
+/**
+ * Lists all known jobs owned by the backend's configured PROGRAM_ID.
+ */
+export async function fetchAllJobs(): Promise<BackendJobSummary[]> {
+  try {
+    const res = await fetch(`${BACKEND_URL}/api/jobs`, { cache: "no-store" });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { jobs?: BackendJobSummary[] };
+    return Array.isArray(data.jobs) ? data.jobs : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches the written spec linked to an on-chain job PDA.
+ */
+export async function fetchJobSpec(
+  jobPda: string
+): Promise<{ title: string; description: string; criteria: string[]; specHash: string } | null> {
+  if (isMockPda(jobPda)) return null;
+  try {
+    const res = await fetch(
+      `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/spec`,
+      { cache: "no-store" }
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      title: string;
+      description: string;
+      criteria: string[];
+      specHash: string;
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches all dispute notes recorded for a job PDA.
+ */
+export async function fetchDisputeNotes(jobPda: string): Promise<DisputeNote[]> {
+  if (isMockPda(jobPda)) return [];
+  try {
+    const res = await fetch(
+      `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/dispute-notes`,
+      { cache: "no-store" }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as { notes?: DisputeNote[] };
+    return Array.isArray(data.notes) ? data.notes : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Fetches the decoded on-chain job state and optional txSignature from the backend.
  */
@@ -103,6 +181,7 @@ export async function fetchJobOnChain(jobPda: string): Promise<{
   job?: Record<string, unknown>;
   txSignature?: string | null;
 } | null> {
+  if (isMockPda(jobPda)) return null;
   const res = await fetch(
     `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}`,
     {
@@ -236,6 +315,13 @@ export async function adminResolve(
  * Gracefully handles 404 REPORT_NOT_FOUND when a job was disputed after review timeout.
  */
 export async function fetchJobReport(jobPda: string): Promise<JobReportResult> {
+  if (isMockPda(jobPda)) {
+    return {
+      success: false,
+      isTimeout: false,
+      data: null,
+    };
+  }
   const res = await fetch(`${BACKEND_URL}/api/reports/${encodeURIComponent(jobPda)}`, {
     cache: "no-store",
   });
@@ -417,6 +503,7 @@ export async function linkJobSpec(
  * Triggers or retries AI evaluation for a Submitted job (B14 / B15).
  */
 export async function triggerJobEvaluation(jobPda: string): Promise<void> {
+  if (isMockPda(jobPda)) return;
   const res = await fetch(
     `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/evaluate`,
     {

@@ -4,7 +4,9 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { WalletButton } from "@pollar/react";
+import { WalletReadyState } from "@solana/wallet-adapter-base";
 import { useWallet } from "@solana/wallet-adapter-react";
+import { useWalletModal } from "@solana/wallet-adapter-react-ui";
 import { PhantomWalletName } from "@solana/wallet-adapter-wallets";
 import { useSession } from "../context/SessionContext";
 import { fetchBackendHealth } from "../lib/api";
@@ -36,11 +38,13 @@ export default function Navbar() {
     switchRole,
   } = useSession();
 
-  const { select, connect, disconnect, connecting } = useWallet();
+  const { wallet, wallets, select, connect, disconnect, connecting } = useWallet();
+  const { setVisible } = useWalletModal();
 
   const [arbiterSol, setArbiterSol] = useState<number>(DUMMY_ARBITER_SOL);
   const [isLiveHealth, setIsLiveHealth] = useState<boolean>(false);
   const [showAdminDemoModal, setShowAdminDemoModal] = useState<boolean>(false);
+  const [pendingPhantomConnect, setPendingPhantomConnect] = useState<boolean>(false);
 
   const isOnboardingPage = pathname === "/onboarding";
 
@@ -61,17 +65,39 @@ export default function Navbar() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!pendingPhantomConnect) return;
+    if (wallet?.adapter.name !== PhantomWalletName) return;
+    setPendingPhantomConnect(false);
+    connect().catch(() => {
+      setVisible(true);
+    });
+  }, [pendingPhantomConnect, wallet, connect, setVisible]);
+
   const handlePhantomClick = async () => {
     if (isPhantomConnected) {
       await disconnect().catch(() => {});
       return;
     }
-    try {
-      select(PhantomWalletName);
-      await connect();
-    } catch {
-      // Wallet adapter surfaces errors or modal if Phantom is unavailable
+    const phantomWallet = wallets.find((w) => w.adapter.name === PhantomWalletName);
+    const isPhantomAvailable =
+      phantomWallet?.readyState === WalletReadyState.Installed ||
+      phantomWallet?.readyState === WalletReadyState.Loadable;
+
+    if (!isPhantomAvailable) {
+      setVisible(true);
+      return;
     }
+
+    if (wallet?.adapter.name === PhantomWalletName) {
+      await connect().catch(() => {
+        setVisible(true);
+      });
+      return;
+    }
+
+    setPendingPhantomConnect(true);
+    select(PhantomWalletName);
   };
 
   const navLinks = [

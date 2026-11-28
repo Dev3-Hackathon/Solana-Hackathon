@@ -3,7 +3,9 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { WalletReadyState } from "@solana/wallet-adapter-base";
 import { useWallet } from "@solana/wallet-adapter-react";
+import { useWalletModal } from "@solana/wallet-adapter-react-ui";
 import { PhantomWalletName } from "@solana/wallet-adapter-wallets";
 import { useSession } from "../../../context/SessionContext";
 
@@ -18,16 +20,25 @@ export default function SellerOnboardingPage() {
   const router = useRouter();
   const {
     phantomAddress,
+    pollarAddress,
     isPhantomConnected,
+    isPollarConnected,
     setRole,
     completeOnboarding,
   } = useSession();
 
-  const { select, connect, disconnect, connecting } = useWallet();
+  const { wallet, wallets, select, connect, disconnect, connecting } = useWallet();
+  const { setVisible } = useWalletModal();
 
   const [phantomError, setPhantomError] = useState<string | null>(null);
+  const [pendingConnect, setPendingConnect] = useState(false);
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [walletTimestamp, setWalletTimestamp] = useState<Date | null>(null);
+
+  const phantomWallet = wallets.find((w) => w.adapter.name === PhantomWalletName);
+  const isPhantomAvailable =
+    phantomWallet?.readyState === WalletReadyState.Installed ||
+    phantomWallet?.readyState === WalletReadyState.Loadable;
 
   useEffect(() => {
     setRole("seller");
@@ -39,20 +50,54 @@ export default function SellerOnboardingPage() {
       return;
     }
     setWalletTimestamp(new Date());
+    setPendingConnect(false);
+    setPhantomError(null);
   }, [isPhantomConnected, phantomAddress]);
 
-  const handleConnectPhantom = async () => {
-    setPhantomError(null);
-    try {
-      select(PhantomWalletName);
-      await connect();
-    } catch (err) {
+  useEffect(() => {
+    if (!pendingConnect) return;
+    if (wallet?.adapter.name !== PhantomWalletName) return;
+
+    let cancelled = false;
+    setPendingConnect(false);
+    connect().catch((err) => {
+      if (cancelled) return;
       setPhantomError(
         err instanceof Error
           ? err.message
-          : "Could not connect Phantom wallet. Ensure Phantom is installed."
+          : "Could not connect Phantom wallet. Ensure Phantom is unlocked or use Demo Seller Mode."
       );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingConnect, wallet, connect]);
+
+  const handleConnectPhantom = async () => {
+    setPhantomError(null);
+    if (!isPhantomAvailable) {
+      setPhantomError(
+        "Phantom extension not detected — install Phantom, pick another wallet, or continue with Demo Seller Mode below."
+      );
+      setVisible(true);
+      return;
     }
+
+    if (wallet?.adapter.name === PhantomWalletName) {
+      try {
+        await connect();
+      } catch (err) {
+        setPhantomError(
+          err instanceof Error
+            ? err.message
+            : "Could not connect Phantom wallet. Ensure Phantom is unlocked."
+        );
+      }
+      return;
+    }
+
+    setPendingConnect(true);
+    select(PhantomWalletName);
   };
 
   const handleDisconnectPhantom = async () => {
@@ -74,10 +119,18 @@ export default function SellerOnboardingPage() {
   };
 
   const handleEnterSellerPortal = () => {
-    if (!isPhantomConnected || !phantomAddress) {
-      setPhantomError("Connect your Phantom wallet first to continue as a Seller.");
+    if (!isPhantomConnected && !isPollarConnected) {
+      setPhantomError(
+        "Connect your Phantom wallet first, or use Demo Seller Mode below to continue."
+      );
       return;
     }
+    completeOnboarding("seller");
+    router.replace("/seller");
+  };
+
+  const handleContinueDemoSeller = () => {
+    setPhantomError(null);
     completeOnboarding("seller");
     router.replace("/seller");
   };
@@ -142,14 +195,23 @@ export default function SellerOnboardingPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             {!isPhantomConnected ? (
-              <button
-                type="button"
-                disabled={connecting}
-                onClick={handleConnectPhantom}
-                className="rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-purple-700 disabled:opacity-50"
-              >
-                {connecting ? "Connecting Phantom..." : "Connect Phantom"}
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={connecting || pendingConnect}
+                  onClick={handleConnectPhantom}
+                  className="rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-purple-700 disabled:opacity-50"
+                >
+                  {connecting || pendingConnect ? "Connecting Phantom..." : "Connect Phantom"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisible(true)}
+                  className="rounded-lg border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-purple-800 hover:bg-purple-50"
+                >
+                  All Wallets
+                </button>
+              </>
             ) : (
               <>
                 <button
@@ -173,6 +235,23 @@ export default function SellerOnboardingPage() {
 
         {phantomError && (
           <p className="text-xs font-medium text-red-600">{phantomError}</p>
+        )}
+
+        {!isPhantomConnected && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-purple-200/80 pt-3">
+            <p className="text-xs text-slate-600">
+              {isPollarConnected && pollarAddress
+                ? `Pollar wallet detected (${pollarAddress.slice(0, 4)}...${pollarAddress.slice(-4)}). You can continue with it or use Demo Seller Mode.`
+                : "No Phantom extension installed? You can still explore the Seller Portal with a demo seller wallet."}
+            </p>
+            <button
+              type="button"
+              onClick={handleContinueDemoSeller}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              {isPollarConnected ? "Continue with Pollar Wallet" : "Continue with Demo Seller Wallet"}
+            </button>
+          </div>
         )}
       </div>
 
