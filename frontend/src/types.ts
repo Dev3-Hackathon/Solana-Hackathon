@@ -52,4 +52,5 @@ export interface JobRecord {
   job: Job;
   verdict?: Verdict;
   disputeReason?: string;
+  txSignature?: string | null;
 }
