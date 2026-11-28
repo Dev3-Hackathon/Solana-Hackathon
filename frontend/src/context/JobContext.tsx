@@ -1,17 +1,20 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { BN, Idl } from "@coral-xyz/anchor";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
 import { Job, JobRecord, JobStatus, Verdict } from "../types";
 import { SEED_JOBS } from "../lib/mockJobs";
 import {
+  adminResolve,
   buildCriteriaArray,
   confirmJobFunding,
   createJobFor,
   disputeFor,
+  fetchAllJobs,
   fetchJobOnChain,
+  fetchJobSpec,
   finalizeJobApi,
   isMockPda,
   linkJobSpec,
@@ -38,6 +41,8 @@ interface JobsContextValue {
   lastTxSignature: string | null;
   getJobByPda: (pda: string) => JobRecord | undefined;
   refreshJobOnChain: (pda: string) => Promise<void>;
+  syncJobsFromBackend: () => Promise<void>;
+  loadJobByPda: (pda: string) => Promise<JobRecord | null>;
   createJob: (
     title: string,
     description: string,
@@ -58,7 +63,11 @@ interface JobsContextValue {
   approveJob: (pda: string) => void;
   disputeJob: (pda: string, reason?: string) => Promise<string | undefined>;
   finalizeJob: (pda: string) => Promise<string | undefined>;
-  resolveDispute: (pda: string, clientBps: number) => void;
+  resolveDispute: (
+    pda: string,
+    clientBps: number,
+    password?: string
+  ) => Promise<string | undefined>;
   resetDemoData: () => void;
 }
 
@@ -132,7 +141,7 @@ function to32ByteArray(specHash: number[] | string): number[] {
 
 export function JobsProvider({ children }: { children: React.ReactNode }) {
   const { publicKey } = useWallet();
-  const { walletAddress, phantomAddress, pollarAddress } = useSession();
+  const { role, walletAddress, phantomAddress, pollarAddress } = useSession();
   const { program, isReady, deriveJobPda, deriveVaultPda } = useProgram(ESCROW_IDL);
 
   const [records, setRecords] = useState<JobRecord[]>([]);
@@ -163,9 +172,97 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     }
   }, [records, isLoaded]);
 
-  const getJobByPda = (pda: string) => records.find((r) => r.pda === pda);
+  const getJobByPda = useCallback(
+    (pda: string) => records.find((r) => r.pda === pda),
+    [records]
+  );
 
-  const refreshJobOnChain = async (pda: string): Promise<void> => {
+  const syncJobsFromBackend = useCallback(async (): Promise<void> => {
+    const remote = await fetchAllJobs();
+    if (remote.length === 0) return;
+
+    const normalizedRemote: JobRecord[] = remote.map((item) => ({
+      pda: item.pda,
+      title: item.title,
+      description: item.description,
+      job: normalizeOnChainJob(item.job),
+      verdict: item.verdict ?? undefined,
+      disputeReason: item.disputeReason ?? undefined,
+      txSignature: item.txSignature ?? null,
+    }));
+
+    setRecords((prev) => {
+      const byPda = new Map<string, JobRecord>();
+      for (const rec of normalizedRemote) {
+        byPda.set(rec.pda, rec);
+      }
+      for (const local of prev) {
+        if (byPda.has(local.pda)) {
+          const merged = byPda.get(local.pda)!;
+          byPda.set(local.pda, {
+            ...merged,
+            txSignature: merged.txSignature ?? local.txSignature,
+            disputeReason: merged.disputeReason ?? local.disputeReason,
+            verdict: merged.verdict ?? local.verdict,
+          });
+        } else if (isMockPda(local.pda)) {
+          byPda.set(local.pda, local);
+        } else {
+          // Keep locally created real PDAs in case RPC hasn't indexed yet
+          byPda.set(local.pda, local);
+        }
+      }
+      return Array.from(byPda.values());
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isLoaded) return;
+    syncJobsFromBackend().catch(() => {});
+  }, [isLoaded, syncJobsFromBackend]);
+
+  const loadJobByPda = useCallback(async (pda: string): Promise<JobRecord | null> => {
+    if (!pda || isMockPda(pda)) return null;
+    try {
+      const [chainRes, specRes] = await Promise.all([
+        fetchJobOnChain(pda),
+        fetchJobSpec(pda),
+      ]);
+      if (!chainRes?.job) return null;
+
+      const normalized = normalizeOnChainJob(chainRes.job);
+      const loaded: JobRecord = {
+        pda,
+        title: specRes?.title || `On-Chain Job #${normalized.jobId}`,
+        description: specRes?.description || "Loaded directly from Solana Devnet.",
+        job: normalized,
+        txSignature: chainRes.txSignature ?? null,
+      };
+
+      setRecords((prev) => {
+        const exists = prev.some((r) => r.pda === pda);
+        if (exists) {
+          return prev.map((r) =>
+            r.pda === pda
+              ? {
+                  ...r,
+                  title: specRes?.title || r.title,
+                  description: specRes?.description || r.description,
+                  job: normalized,
+                  txSignature: chainRes.txSignature ?? r.txSignature,
+                }
+              : r
+          );
+        }
+        return [loaded, ...prev];
+      });
+      return loaded;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const refreshJobOnChain = useCallback(async (pda: string): Promise<void> => {
     if (!pda || isMockPda(pda)) return;
     if (isReady && program) {
       try {
@@ -208,7 +305,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore if backend unavailable
     }
-  };
+  }, [isReady, program]);
 
   const createJob = async (
     title: string,
@@ -437,6 +534,12 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     pda: string,
     deliverableUri: string
   ): Promise<string | undefined> => {
+    if (role !== "seller") {
+      throw new Error(
+        "Only the Seller (Freelancer) can submit deliverables. Switch to Seller role to submit work."
+      );
+    }
+
     const now = Math.floor(Date.now() / 1000);
     const existing = records.find((r) => r.pda === pda);
 
@@ -493,30 +596,41 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     return undefined;
   };
 
-  const recordVerdict = (pda: string, verdict: Verdict, nextStatus?: JobStatus) => {
-    const now = Math.floor(Date.now() / 1000);
-    const verdictCode =
-      verdict.verdict === "pass" ? 1 : verdict.verdict === "fail" ? 2 : 3;
+  const recordVerdict = useCallback(
+    (pda: string, verdict: Verdict, nextStatus?: JobStatus) => {
+      const now = Math.floor(Date.now() / 1000);
+      const verdictCode =
+        verdict.verdict === "pass" ? 1 : verdict.verdict === "fail" ? 2 : 3;
 
-    setRecords((prev) =>
-      prev.map((r) => {
-        if (r.pda !== pda) return r;
-        const resolvedStatus: JobStatus =
-          nextStatus ?? (verdict.verdict === "inconclusive" ? "Disputed" : "Submitted");
-        return {
-          ...r,
-          verdict,
-          job: {
-            ...r.job,
-            status: resolvedStatus,
-            verdict: verdictCode,
-            verdictScore: verdict.score,
-            verdictProposedAt: now,
-          },
-        };
-      })
-    );
-  };
+      setRecords((prev) =>
+        prev.map((r) => {
+          if (r.pda !== pda) return r;
+          const resolvedStatus: JobStatus =
+            nextStatus ??
+            (r.job.status === "Released" ||
+            r.job.status === "Refunded" ||
+            r.job.status === "Resolved" ||
+            r.job.status === "Disputed"
+              ? r.job.status
+              : verdict.verdict === "inconclusive"
+              ? "Disputed"
+              : "VerdictProposed");
+          return {
+            ...r,
+            verdict,
+            job: {
+              ...r.job,
+              status: resolvedStatus,
+              verdict: verdictCode,
+              verdictScore: verdict.score,
+              verdictProposedAt: r.job.verdictProposedAt || now,
+            },
+          };
+        })
+      );
+    },
+    []
+  );
 
   const approveJob = (pda: string) => {
     setRecords((prev) =>
@@ -615,19 +729,55 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     return undefined;
   };
 
-  const resolveDispute = (pda: string, clientBps: number) => {
-    const status: JobStatus =
+  const resolveDispute = async (
+    pda: string,
+    clientBps: number,
+    password?: string
+  ): Promise<string | undefined> => {
+    const release = clientBps === 0;
+    const nextStatus: JobStatus =
       clientBps === 10000 ? "Refunded" : clientBps === 0 ? "Released" : "Resolved";
+
+    if (!isMockPda(pda)) {
+      const resolvedPassword =
+        password ||
+        (typeof window !== "undefined"
+          ? window.sessionStorage.getItem("proofpay_admin_passcode") || undefined
+          : undefined) ||
+        process.env.NEXT_PUBLIC_ADMIN_PASSWORD ||
+        "admin";
+
+      const res = await adminResolve(pda, release, resolvedPassword);
+      const txSig = res.txSignature ?? undefined;
+      if (txSig) setLastTxSignature(txSig);
+
+      const normalizedJob = res.job ? normalizeOnChainJob(res.job) : null;
+      setRecords((prev) =>
+        prev.map((r) =>
+          r.pda === pda
+            ? {
+                ...r,
+                txSignature: txSig ?? r.txSignature,
+                job: normalizedJob ?? { ...r.job, status: nextStatus },
+              }
+            : r
+        )
+      );
+      return txSig;
+    }
+
     setRecords((prev) =>
       prev.map((r) =>
-        r.pda === pda ? { ...r, job: { ...r.job, status } } : r
+        r.pda === pda ? { ...r, job: { ...r.job, status: nextStatus } } : r
       )
     );
+    return undefined;
   };
 
   const resetDemoData = () => {
     window.localStorage.removeItem(STORAGE_KEY);
     setRecords(SEED_JOBS);
+    syncJobsFromBackend().catch(() => {});
   };
 
   return (
@@ -639,6 +789,8 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         lastTxSignature,
         getJobByPda,
         refreshJobOnChain,
+        syncJobsFromBackend,
+        loadJobByPda,
         createJob,
         createJobWithPollar,
         updateJobPrice,

@@ -26,6 +26,19 @@ function loadArbiter(): Keypair {
 // Only this module ever touches the private key. Never log it.
 export const arbiter = loadArbiter();
 
+function loadOptionalAdmin(): Keypair | null {
+  const file = path.resolve(env.ADMIN_KEYPAIR_PATH);
+  if (!fs.existsSync(file)) return null;
+  try {
+    const secret = Uint8Array.from(JSON.parse(fs.readFileSync(file, "utf8")));
+    return Keypair.fromSecretKey(secret);
+  } catch {
+    return null;
+  }
+}
+
+export const adminKeypair = loadOptionalAdmin();
+
 let cachedProgram: Program | null = null;
 
 export function getProgram(): Program {
@@ -251,6 +264,35 @@ export async function finalizeOnChain(
       freelancer: new PublicKey(freelancer),
     })
     .signers([arbiter])
+    .rpc();
+
+  return txSignature;
+}
+
+export async function resolveDisputeOnChain(
+  jobPda: string,
+  client: string,
+  freelancer: string,
+  release: boolean
+): Promise<string> {
+  if (!adminKeypair) {
+    throw new HttpError(
+      503,
+      "ADMIN_KEYPAIR_NOT_CONFIGURED",
+      "Admin keypair file is not configured on the backend"
+    );
+  }
+
+  const program = getProgram();
+  const txSignature = await program.methods
+    .resolveDispute(release)
+    .accounts({
+      admin: adminKeypair.publicKey,
+      job: new PublicKey(jobPda),
+      client: new PublicKey(client),
+      freelancer: new PublicKey(freelancer),
+    })
+    .signers([arbiter, adminKeypair])
     .rpc();
 
   return txSignature;

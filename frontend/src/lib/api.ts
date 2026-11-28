@@ -100,6 +100,80 @@ export function buildCriteriaArray(rawInput: string, fallbackTitle?: string): st
   return merged;
 }
 
+export interface BackendJobSummary {
+  pda: string;
+  title: string;
+  description: string;
+  criteria?: string[];
+  job: Record<string, unknown>;
+  verdict?: Verdict | null;
+  txSignature?: string | null;
+  disputeReason?: string | null;
+  disputeNotes?: Array<{ wallet: string; reason: string; createdAt: string }>;
+}
+
+export interface DisputeNote {
+  wallet: string;
+  reason: string;
+  createdAt: string;
+}
+
+/**
+ * Lists all known jobs owned by the backend's configured PROGRAM_ID.
+ */
+export async function fetchAllJobs(): Promise<BackendJobSummary[]> {
+  try {
+    const res = await fetch(`${BACKEND_URL}/api/jobs`, { cache: "no-store" });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { jobs?: BackendJobSummary[] };
+    return Array.isArray(data.jobs) ? data.jobs : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches the written spec linked to an on-chain job PDA.
+ */
+export async function fetchJobSpec(
+  jobPda: string
+): Promise<{ title: string; description: string; criteria: string[]; specHash: string } | null> {
+  if (isMockPda(jobPda)) return null;
+  try {
+    const res = await fetch(
+      `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/spec`,
+      { cache: "no-store" }
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      title: string;
+      description: string;
+      criteria: string[];
+      specHash: string;
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches all dispute notes recorded for a job PDA.
+ */
+export async function fetchDisputeNotes(jobPda: string): Promise<DisputeNote[]> {
+  if (isMockPda(jobPda)) return [];
+  try {
+    const res = await fetch(
+      `${BACKEND_URL}/api/jobs/${encodeURIComponent(jobPda)}/dispute-notes`,
+      { cache: "no-store" }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as { notes?: DisputeNote[] };
+    return Array.isArray(data.notes) ? data.notes : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Fetches the decoded on-chain job state and optional txSignature from the backend.
  */

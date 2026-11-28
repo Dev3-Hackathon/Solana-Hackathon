@@ -19,7 +19,7 @@ declare_id!("7UDkjnY69veXxyVm8DkSbfKgMz1jd4w7M3geonDAmiZu");
 pub const ARBITER: Pubkey = pubkey!("6jBZbaCVcBAvHYSzgrQJFuiQB18vXwhCK9EsohsGMoy1");
 /// Human dispute resolver. Only allowed to call `resolve_dispute`.
 /// Replace with `solana-keygen pubkey keys/admin.json`.
-pub const ADMIN: Pubkey = pubkey!("B8y8yNjSd3EhbMfjeUexkdgY5fo5Uq3jYaZ3R6xWSjqG");
+pub const ADMIN: Pubkey = pubkey!("5Uqhxi1fSVsb1S9wsUogMw4kNNJsy6Qnr28aQ735m2cU");
 
 pub const JOB_SEED: &[u8] = b"job";
 pub const MAX_URI_LEN: usize = 200;

@@ -21,6 +21,7 @@ import { fetchDeliverable } from "../fetcher";
 import { sha256Hex } from "../hash";
 import { HttpError, parseBody, requirePubkey } from "../http";
 import {
+  adminKeypair,
   confirmFundingOnChain,
   createJobForOnChain,
   disputeForOnChain,
@@ -32,6 +33,7 @@ import {
   isWindowClosedAnchorError,
   isWindowOpenAnchorError,
   proposeVerdictOnChain,
+  resolveDisputeOnChain,
   submitWorkForOnChain,
 } from "../solana";
 import { z } from "zod";
@@ -174,6 +176,67 @@ jobsRouter.post("/jobs/:jobPda/confirm-funding", async (req, res) => {
 
   console.log(`[confirm-funding] ${jobPda} marked funded (tx: ${txSignature})`);
   res.json({ status: "funded", txSignature });
+});
+
+// GET /api/jobs — list all known jobs owned by the configured PROGRAM_ID
+jobsRouter.get("/jobs", async (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT js.job_pda, s.title, s.description, s.criteria_json,
+              r.verdict_json, r.tx_sig
+       FROM job_specs js
+       JOIN specs s ON s.id = js.spec_id
+       LEFT JOIN reports r ON r.job_pda = js.job_pda
+       ORDER BY s.created_at DESC
+       LIMIT 50`
+    )
+    .all() as Array<{
+    job_pda: string;
+    title: string;
+    description: string;
+    criteria_json: string;
+    verdict_json: string | null;
+    tx_sig: string | null;
+  }>;
+
+  const jobs = (
+    await Promise.all(
+      rows.map(async (row) => {
+        try {
+          const onChain = await getJob(row.job_pda);
+          const notes = db
+            .prepare(
+              `SELECT wallet, reason, created_at
+               FROM dispute_notes
+               WHERE job_pda = ?
+               ORDER BY id DESC`
+            )
+            .all(row.job_pda) as DisputeNoteRow[];
+
+          return {
+            pda: row.job_pda,
+            title: row.title,
+            description: row.description,
+            criteria: JSON.parse(row.criteria_json) as string[],
+            job: onChain,
+            verdict: row.verdict_json ? (JSON.parse(row.verdict_json) as Verdict) : null,
+            txSignature: row.tx_sig,
+            disputeReason: notes[0]?.reason ?? null,
+            disputeNotes: notes.map((n) => ({
+              wallet: n.wallet,
+              reason: n.reason,
+              createdAt: n.created_at,
+            })),
+          };
+        } catch {
+          // Skip accounts belonging to older/different program IDs or not yet on-chain
+          return null;
+        }
+      })
+    )
+  ).filter((item): item is NonNullable<typeof item> => item !== null);
+
+  res.json({ jobs });
 });
 
 // GET /api/jobs/:jobPda — decoded on-chain job state
@@ -370,6 +433,80 @@ jobsRouter.post("/jobs/:jobPda/finalize", async (req, res) => {
   }));
 
   console.log(`[finalize] ${jobPda} settled on-chain (tx: ${txSignature})`);
+  res.json({ ok: true, txSignature, job: updatedJob });
+});
+
+const adminResolveSchema = z.object({
+  release: z.boolean(),
+  password: z.string().min(1),
+});
+
+// POST /api/admin/jobs/:jobPda/resolve — Admin final resolution for a Disputed job
+jobsRouter.post("/admin/jobs/:jobPda/resolve", async (req, res) => {
+  const jobPda = requirePubkey(req.params.jobPda);
+  const body = parseBody(adminResolveSchema, req.body);
+
+  if (body.password.trim() !== env.ADMIN_PASSWORD.trim()) {
+    throw new HttpError(401, "INVALID_ADMIN_PASSWORD", "Invalid admin passcode");
+  }
+
+  const job = await getJob(jobPda);
+  if (job.status !== "disputed") {
+    throw new HttpError(
+      409,
+      "INVALID_JOB_STATUS",
+      `Job must be in 'disputed' status to resolve (current: '${job.status}')`
+    );
+  }
+
+  if (!adminKeypair) {
+    throw new HttpError(
+      503,
+      "ADMIN_KEYPAIR_NOT_CONFIGURED",
+      "Admin keypair is not configured on this backend"
+    );
+  }
+
+  if (adminKeypair.publicKey.toBase58() !== job.admin) {
+    throw new HttpError(
+      403,
+      "ADMIN_KEY_MISMATCH",
+      `Configured admin keypair (${adminKeypair.publicKey.toBase58()}) does not match on-chain job.admin (${job.admin})`
+    );
+  }
+
+  let txSignature: string;
+  try {
+    txSignature = await resolveDisputeOnChain(
+      jobPda,
+      job.client,
+      job.freelancer,
+      body.release
+    );
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    if (isInvalidStatusAnchorError(err)) {
+      throw new HttpError(
+        409,
+        "INVALID_JOB_STATUS",
+        "Job is no longer in 'disputed' status"
+      );
+    }
+    throw new HttpError(
+      502,
+      "TX_FAILED",
+      `Failed to submit resolve_dispute on-chain: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const updatedJob = await getJob(jobPda).catch(() => ({
+    ...job,
+    status: body.release ? ("released" as const) : ("refunded" as const),
+  }));
+
+  console.log(
+    `[admin/resolve] ${jobPda} resolved (${body.release ? "release" : "refund"}, tx: ${txSignature})`
+  );
   res.json({ ok: true, txSignature, job: updatedJob });
 });
 
