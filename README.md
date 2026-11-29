@@ -6,10 +6,10 @@ Clients sign in with Google through Pollar and pay into an on-chain escrow. An A
 
 | | |
 |---|---|
-| 🎥 **Demo video** | _add YouTube link here_ |
-| 🌐 **Live app** | https://solana-hackathon-puce.vercel.app (Solana devnet; free hosting, so the first load can take up to 60 s) |
-| ⛓ **Program (devnet)** | [`7UDkjnY69veXxyVm8DkSbfKgMz1jd4w7M3geonDAmiZu`](https://explorer.solana.com/address/7UDkjnY69veXxyVm8DkSbfKgMz1jd4w7M3geonDAmiZu?cluster=devnet) |
-| 🏆 **Track** | Pollar: *Best Solana app powered by Pollar* |
+| **Demo video** | _https://drive.google.com/drive/folders/1oHLf7CLi9uPdMbkE4Lm5oOS6LupTwfDV?usp=sharing_ |
+| **Live app** | https://solana-hackathon-puce.vercel.app (Solana devnet; free hosting, so the first load can take up to 60 s) |
+| **Program (devnet)** | [`7UDkjnY69veXxyVm8DkSbfKgMz1jd4w7M3geonDAmiZu`](https://explorer.solana.com/address/7UDkjnY69veXxyVm8DkSbfKgMz1jd4w7M3geonDAmiZu?cluster=devnet) |
+| **Track** | Pollar: *Best Solana app powered by Pollar* |
 
 ---
 
